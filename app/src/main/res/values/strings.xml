@@ -1,0 +1,40 @@
+<resources>
+    <string name="app_name">NOTP</string>
+
+    <!-- 접근성 서비스 -->
+    <string name="accessibility_service_description">네이버 플레이스 자동화를 위한 접근성 서비스</string>
+
+    <!-- 메인 화면 -->
+    <string name="main_title">네이버 오가닉 트래픽 품앗이</string>
+    <string name="btn_create_room">🏠 방 만들기</string>
+    <string name="btn_join_room">🚪 방 참여하기</string>
+    <string name="btn_solo_mode">⚙️ 단독 실행</string>
+    <string name="hint_nickname">닉네임 입력</string>
+
+    <!-- 알림 제어 -->
+    <string name="floating_pause_description">매크로 일시정지 버튼</string>
+
+    <!-- 단독 실행 화면 -->
+    <string name="solo_title">단독 실행</string>
+    <string name="hint_search_keyword">검색 키워드 (예: 강남 맛집)</string>
+    <string name="hint_business_name">업체명 (예: 강남 스시)</string>
+    <string name="hint_business_type">업종 (기본: 음식점)</string>
+    <string name="btn_start_test">🚀 테스트 시작</string>
+
+    <!-- 방 화면 -->
+    <string name="room_code_format">방 코드: %s</string>
+    <string name="room_participants">참여자: %d/%d</string>
+    <string name="btn_ready">준비완료</string>
+    <string name="btn_cancel_ready">준비취소</string>
+    <string name="btn_start_all">🚀 모두 시작</string>
+    <string name="btn_leave_room">🚪 나가기</string>
+
+    <!-- 상태 메시지 -->
+    <string name="status_ready">✅ 준비완료</string>
+    <string name="status_waiting">⏳ 입력 중</string>
+    <string name="macro_paused">⏸️ 매크로 일시정지됨</string>
+    <string name="macro_resumed">▶️ 매크로 재개됨</string>
+
+    <!-- 안내 메시지 -->
+    <string name="accessibility_guide">📌 시작 전 접근성 서비스를 활성화하세요</string>
+</resources>

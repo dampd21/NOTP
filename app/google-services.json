@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "108595398505",
+    "firebase_url": "https://notp-258b0-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "notp-258b0",
+    "storage_bucket": "notp-258b0.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:108595398505:android:58c01b333b420f3fca5ff8",
+        "android_client_info": {
+          "package_name": "com.example.autoairplanemode"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDOXn5GMmDLnTEP1Ylalf5u6mRyVlmw1pg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

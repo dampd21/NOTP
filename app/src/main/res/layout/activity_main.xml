@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="24dp"
+    android:gravity="center"
+    android:background="#F5F5F5">
+
+    <!-- 앱 제목 -->
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="NOTP"
+        android:textSize="36sp"
+        android:textStyle="bold"
+        android:textColor="#1EC800"
+        android:layout_marginBottom="8dp" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="네이버 오가닉 트래픽 품앗이"
+        android:textSize="14sp"
+        android:textColor="#757575"
+        android:layout_marginBottom="48dp" />
+
+    <!-- 메인 카드 -->
+    <androidx.cardview.widget.CardView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="16dp"
+        app:cardCornerRadius="12dp"
+        app:cardElevation="4dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="20dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="모드 선택"
+                android:textSize="18sp"
+                android:textStyle="bold"
+                android:textColor="#212121"
+                android:layout_marginBottom="16dp" />
+
+            <!-- 방 만들기 버튼 -->
+            <Button
+                android:id="@+id/btnCreateRoom"
+                android:layout_width="match_parent"
+                android:layout_height="60dp"
+                android:text="🏠 방 만들기"
+                android:textSize="18sp"
+                android:textStyle="bold"
+                android:backgroundTint="#4CAF50"
+                android:layout_marginBottom="12dp" />
+
+            <!-- 방 참여하기 버튼 -->
+            <Button
+                android:id="@+id/btnJoinRoom"
+                android:layout_width="match_parent"
+                android:layout_height="60dp"
+                android:text="🚪 방 참여하기"
+                android:textSize="18sp"
+                android:textStyle="bold"
+                android:backgroundTint="#2196F3"
+                android:layout_marginBottom="12dp" />
+
+            <!-- 단독 실행 버튼 -->
+            <Button
+                android:id="@+id/btnSoloMode"
+                android:layout_width="match_parent"
+                android:layout_height="60dp"
+                android:text="⚙️ 단독 실행"
+                android:textSize="18sp"
+                android:textStyle="bold"
+                android:backgroundTint="#9E9E9E" />
+
+        </LinearLayout>
+
+    </androidx.cardview.widget.CardView>
+
+    <!-- 안내 문구 -->
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="📌 접근성 서비스를 먼저 활성화하세요"
+        android:textSize="12sp"
+        android:textColor="#999999"
+        android:layout_marginTop="16dp"
+        android:gravity="center" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="💡 방 만들기: 최대 5명까지 함께 실행"
+        android:textSize="11sp"
+        android:textColor="#999999"
+        android:layout_marginTop="8dp"
+        android:gravity="center" />
+
+</LinearLayout>
