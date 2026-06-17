@@ -3,71 +3,86 @@ package com.example.autoairplanemode
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import com.google.android.material.textfield.TextInputEditText
 
+/**
+ * 🔥 LoginActivity.kt v30.0 (Firebase Auth 버전)
+ * - 이메일 + 비밀번호 로그인
+ */
 class LoginActivity : AppCompatActivity() {
 
-    private lateinit var etNickname: TextInputEditText
+    private lateinit var etEmail: EditText
+    private lateinit var etPassword: EditText
     private lateinit var btnLogin: Button
-    private lateinit var btnGoToSignUp: Button
+    private lateinit var tvSignUp: TextView
+    private lateinit var cbAutoLogin: CheckBox
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_login)
 
         initViews()
-        setupListeners()
-
-        android.util.Log.d("LoginActivity", "로그인 화면 시작")
     }
 
     private fun initViews() {
-        etNickname = findViewById(R.id.etNickname)
+        etEmail = findViewById(R.id.etEmail)
+        etPassword = findViewById(R.id.etPassword)
         btnLogin = findViewById(R.id.btnLogin)
-        btnGoToSignUp = findViewById(R.id.btnGoToSignUp)
-    }
+        tvSignUp = findViewById(R.id.tvSignUp)
+        cbAutoLogin = findViewById(R.id.cbAutoLogin)
 
-    private fun setupListeners() {
         btnLogin.setOnClickListener {
-            attemptLogin()
+            login()
         }
 
-        btnGoToSignUp.setOnClickListener {
-            val intent = Intent(this, SignUpActivity::class.java)
-            startActivity(intent)
+        tvSignUp.setOnClickListener {
+            startActivity(Intent(this, SignUpActivity::class.java))
         }
     }
 
-    private fun attemptLogin() {
-        val nickname = etNickname.text.toString().trim()
+    private fun login() {
+        val email = etEmail.text.toString().trim()
+        val password = etPassword.text.toString().trim()
 
-        if (nickname.isEmpty()) {
-            Toast.makeText(this, "닉네임을 입력해주세요", Toast.LENGTH_SHORT).show()
+        if (email.isEmpty()) {
+            Toast.makeText(this, "이메일을 입력하세요", Toast.LENGTH_SHORT).show()
             return
         }
 
-        android.util.Log.d("LoginActivity", "로그인 시도: $nickname")
-        Toast.makeText(this, "로그인 중...", Toast.LENGTH_SHORT).show()
+        if (password.isEmpty()) {
+            Toast.makeText(this, "비밀번호를 입력하세요", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        btnLogin.isEnabled = false
+        btnLogin.text = "로그인 중..."
 
         UserManager.login(
-            nickname = nickname,
+            email = email,
+            password = password,
             onSuccess = { user ->
-                android.util.Log.d("LoginActivity", "로그인 성공: ${user.nickname}")
-                Toast.makeText(this, "환영합니다, ${user.nickname}님!", Toast.LENGTH_SHORT).show()
+                // 자동 로그인 저장
+                UserManager.saveAutoLogin(this, cbAutoLogin.isChecked)
 
-                // MainActivity로 이동
-                val intent = Intent(this, MainActivity::class.java)
-                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-                startActivity(intent)
+                Toast.makeText(
+                    this,
+                    "환영합니다, ${user.nickname}님!",
+                    Toast.LENGTH_SHORT
+                ).show()
+
+                startActivity(Intent(this, MainActivity::class.java))
                 finish()
             },
             onError = { error ->
-                android.util.Log.e("LoginActivity", "로그인 실패: $error")
+                btnLogin.isEnabled = true
+                btnLogin.text = "로그인"
+
                 Toast.makeText(this, error, Toast.LENGTH_LONG).show()
-            },
-            context = this
+            }
         )
     }
 }

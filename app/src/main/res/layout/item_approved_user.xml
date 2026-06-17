@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_margin="8dp"
+    app:cardElevation="4dp"
+    app:cardCornerRadius="12dp"
+    app:cardBackgroundColor="#FFFFFF">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <!-- 닉네임 -->
+        <TextView
+            android:id="@+id/tvNickname"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="👤 닉네임"
+            android:textSize="18sp"
+            android:textColor="#212121"
+            android:textStyle="bold" />
+
+        <!-- 🔥 이메일 추가 -->
+        <TextView
+            android:id="@+id/tvEmail"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="📧 이메일"
+            android:textSize="14sp"
+            android:textColor="#555555"
+            android:layout_marginTop="4dp"/>
+
+        <!-- 업체명 -->
+        <TextView
+            android:id="@+id/tvBusinessName"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="🏢 업체명"
+            android:textSize="14sp"
+            android:textColor="#424242"
+            android:layout_marginTop="4dp" />
+
+        <!-- 만료일 -->
+        <TextView
+            android:id="@+id/tvExpiry"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="⏰ 만료일: 2025-12-31"
+            android:textSize="14sp"
+            android:textColor="#424242"
+            android:layout_marginTop="4dp" />
+
+        <!-- 남은 일수 -->
+        <TextView
+            android:id="@+id/tvRemaining"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="📅 30일 남음"
+            android:textSize="14sp"
+            android:textColor="#2196F3"
+            android:textStyle="bold"
+            android:layout_marginTop="4dp" />
+
+        <!-- 버튼 영역 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="12dp">
+
+            <!-- 상세 버튼 -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnDetail"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="상세"
+                android:textSize="14sp"
+                android:layout_marginEnd="4dp"
+                app:cornerRadius="8dp"
+                app:backgroundTint="#9E9E9E"
+                style="@style/Widget.Material3.Button" />
+
+            <!-- 연장 버튼 -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnExtend"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="⏰ 연장"
+                android:textSize="14sp"
+                android:layout_marginStart="4dp"
+                android:layout_marginEnd="4dp"
+                app:cornerRadius="8dp"
+                app:backgroundTint="#FF9800"
+                style="@style/Widget.Material3.Button" />
+
+            <!-- 철회 버튼 -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnRevoke"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="🚫 철회"
+                android:textSize="14sp"
+                android:layout_marginStart="4dp"
+                app:cornerRadius="8dp"
+                app:backgroundTint="#F44336"
+                style="@style/Widget.Material3.Button" />
+        </LinearLayout>
+    </LinearLayout>
+</com.google.android.material.card.MaterialCardView>

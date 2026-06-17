@@ -67,7 +67,6 @@ class RoomListActivity : AppCompatActivity() {
     private fun setupListeners() {
         btnRefresh.setOnClickListener {
             Toast.makeText(this, "🔄 새로고침", Toast.LENGTH_SHORT).show()
-            // 실시간 리스너가 자동으로 업데이트하므로 별도 로드 불필요
         }
 
         btnBack.setOnClickListener {
@@ -75,21 +74,29 @@ class RoomListActivity : AppCompatActivity() {
         }
     }
 
-    // ✅ 수정: 실시간 리스너만 사용
     private fun startRealtimeListener() {
         android.util.Log.d("RoomListActivity", "실시간 방 목록 리스너 시작")
 
         roomsListener = FirebaseManager.listenToRoomsList { roomMaps ->
             android.util.Log.d("RoomListActivity", "실시간 방 목록 업데이트: ${roomMaps.size}개")
 
-            // ✅ Map → Room 변환
+            // ✅ Map → Room 변환 + 유령 방 필터링
             val rooms = roomMaps.mapNotNull { map ->
                 try {
+                    val currentCount = (map["currentCount"] as? Long)?.toInt() ?: 0
+
+                    // ✅ 빈 방 필터링 (currentCount == 0)
+                    if (currentCount == 0) {
+                        val roomCode = map["roomCode"] as? String ?: "unknown"
+                        android.util.Log.d("RoomListActivity", "⚠️ 유령 방 발견, 필터링: $roomCode (인원: $currentCount)")
+                        return@mapNotNull null
+                    }
+
                     Room(
                         roomCode = map["roomCode"] as? String ?: "",
                         roomName = map["roomName"] as? String ?: "",
                         hostName = map["hostName"] as? String ?: "",
-                        currentCount = (map["currentCount"] as? Long)?.toInt() ?: 0,
+                        currentCount = currentCount,
                         maxParticipants = (map["maxParticipants"] as? Long)?.toInt() ?: 0,
                         createdAt = map["createdAt"] as? Long ?: 0L
                     )
@@ -98,6 +105,8 @@ class RoomListActivity : AppCompatActivity() {
                     null
                 }
             }
+
+            android.util.Log.d("RoomListActivity", "✅ 필터링 후 활성 방 개수: ${rooms.size}개")
 
             roomsList.clear()
             roomsList.addAll(rooms)
@@ -149,9 +158,9 @@ class RoomListActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
 
-        // ✅ 수정: 리스너 제거
         roomsListener?.let {
             FirebaseManager.database.getReference("rooms").removeEventListener(it)
+            android.util.Log.d("RoomListActivity", "✅ 방 목록 리스너 제거")
         }
 
         android.util.Log.d("RoomListActivity", "방 목록 화면 종료")
@@ -184,7 +193,6 @@ class RoomsAdapter(
         holder.tvHostName.text = "방장: ${room.hostName}"
         holder.tvParticipantCount.text = "${room.currentCount} / ${room.maxParticipants}명"
 
-        // 인원이 거의 찼을 때 색상 변경
         if (room.currentCount >= room.maxParticipants) {
             holder.tvParticipantCount.setTextColor(
                 holder.itemView.context.getColor(android.R.color.holo_red_dark)

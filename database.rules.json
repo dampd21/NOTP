@@ -1,0 +1,104 @@
+{
+  "rules": {
+    // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    // 사용자 (users)
+    // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    "users": {
+      "$userId": {
+        // 읽기: 모두 허용 (품앗이를 위해 필요)
+        ".read": "true",
+        
+        // 쓰기: 본인만 가능
+        ".write": "!data.exists() || data.child('userId').val() === $userId",
+        
+        // 필수 필드 검증
+        ".validate": "newData.hasChildren(['userId', 'nickname', 'businessName', 'keywords', 'isOnline', 'createdAt'])",
+        
+        // 각 필드 검증
+        "userId": {
+          ".validate": "newData.isString() && newData.val() === $userId"
+        },
+        "nickname": {
+          ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+        },
+        "name": {
+          ".validate": "newData.isString()"
+        },
+        "phone": {
+          ".validate": "newData.isString()"
+        },
+        "email": {
+          ".validate": "newData.isString()"
+        },
+        "businessName": {
+          ".validate": "newData.isString() && newData.val().length > 0"
+        },
+        "keywords": {
+          ".validate": "newData.hasChildren()"
+        },
+        "isOnline": {
+          ".validate": "newData.isBoolean()"
+        },
+        "createdAt": {
+          ".validate": "newData.isNumber()"
+        }
+      }
+    },
+    
+    // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    // 닉네임 (nicknames)
+    // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    "nicknames": {
+      "$nickname": {
+        // 읽기: 모두 허용 (중복 체크를 위해 필요)
+        ".read": "true",
+        
+        // 쓰기: 새로 생성하거나, 본인 것만 수정 가능
+        ".write": "!data.exists() || root.child('users').child(data.val()).child('nickname').val() === $nickname",
+        
+        // userId 형식 검증
+        ".validate": "newData.isString() && newData.val().matches(/^USER_[0-9]+_[0-9]+$/)"
+      }
+    },
+    
+    // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    // 방 (rooms)
+    // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    "rooms": {
+      "$roomId": {
+        // 읽기: 모두 허용 (방 목록 조회를 위해 필요)
+        ".read": "true",
+        
+        // 쓰기: 모두 허용 (참가자 추가/삭제를 위해 필요)
+        ".write": "true",
+        
+        // 필수 필드 검증
+        ".validate": "newData.hasChildren(['roomId', 'roomName', 'maxParticipants', 'createdAt'])",
+        
+        // 각 필드 검증
+        "roomId": {
+          ".validate": "newData.isString() && newData.val() === $roomId"
+        },
+        "roomName": {
+          ".validate": "newData.isString() && newData.val().length > 0"
+        },
+        "maxParticipants": {
+          ".validate": "newData.isNumber() && newData.val() >= 2 && newData.val() <= 15"
+        },
+        "createdAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "participants": {
+          "$userId": {
+            ".validate": "newData.hasChildren(['userId', 'nickname', 'businessName', 'keywords', 'isReady'])"
+          }
+        },
+        "heartbeats": {
+          "$userId": {
+            ".validate": "newData.isNumber()"
+          }
+        }
+      }
+    }
+  }
+}

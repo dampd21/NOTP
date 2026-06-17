@@ -5,37 +5,60 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
+import kotlinx.coroutines.*
 import kotlin.random.Random
+import com.google.firebase.database.FirebaseDatabase
 
 class AutoClickService : AccessibilityService() {
 
     companion object {
         var instance: AutoClickService? = null
+        private const val TAG = "AutoClickService"
     }
 
+    // ========== Coroutine ==========
+    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var macroJob: Job? = null
+
+    // ========== 변수 선언 ==========
     private var currentSearchKeyword: String = ""
     private var currentBusinessName: String = ""
     private var currentUserId: String = ""
     private var screenWidth: Int = 0
     private var screenHeight: Int = 0
     private var swipeAttempts: Int = 0
-    private val maxSwipeAttempts: Int = 20
+    private val maxSwipeAttempts: Int = 15
 
-    private var isPaused = false
-    private val pauseLock = Object()
+    // ========== 하트비트 & 이탈 감지 ==========
+    private var heartbeatHandler: Handler? = null
+    private var heartbeatRunnable: Runnable? = null
+    private var disconnectCheckHandler: Handler? = null
+    private var disconnectCheckRunnable: Runnable? = null
+    private var pumasiRoomCode: String = ""
 
+    // ========== 실행 상태 ==========
+    private var isRunning = false
+
+    // ========== 품앗이 큐 ==========
     private val macroQueue = mutableListOf<Triple<String, String, String>>()
     private var currentQueueIndex = 0
     private var isRunningPumasi = false
 
+    // ========== 솔로 반복 ==========
+    private var soloRepeatCount = 1
+    private var currentSoloRepeat = 0
+
+    // ========== 서비스 연결 ==========
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -46,28 +69,107 @@ class AutoClickService : AccessibilityService() {
         screenWidth = metrics.widthPixels
         screenHeight = metrics.heightPixels
 
-        Toast.makeText(this, "접근성 서비스 활성화됨", Toast.LENGTH_SHORT).show()
-        android.util.Log.d("AutoClick", "📱 화면 크기: ${screenWidth} x ${screenHeight}")
+        Log.d(TAG, "✅ 서비스 연결 완료 - 화면: ${screenWidth}x${screenHeight}")
+        Toast.makeText(this, "✅ 접근성 서비스 활성화", Toast.LENGTH_SHORT).show()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-    override fun onInterrupt() {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // 필요 시 이벤트 처리 (현재는 비활성)
+    }
+
+    override fun onInterrupt() {
+        Log.d(TAG, "onInterrupt 호출")
+    }
 
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         return super.onUnbind(intent)
     }
 
-    fun setSearchInfo(searchKeyword: String, businessName: String) {
-        currentSearchKeyword = searchKeyword
-        currentBusinessName = businessName
-        android.util.Log.d("NaverCache", "검색 키워드: $searchKeyword, 업체명: $businessName")
+    // ========== 강제 중지 ==========
+    fun forceStop() {
+        Log.d(TAG, "🛑 강제 중지 시작")
+
+        // ✅ 품앗이 방 삭제 (추가!)
+        if (isRunningPumasi && pumasiRoomCode.isNotEmpty()) {
+            deleteRoomSafely(pumasiRoomCode)
+        }
+
+        macroJob?.cancel()
+        macroJob = null
+
+        isRunning = false
+        swipeAttempts = 0
+
+        stopHeartbeat()
+        stopDisconnectCheck()
+
+        if (isRunningPumasi && pumasiRoomCode.isNotEmpty()) {
+            Handler(Looper.getMainLooper()).post {
+                FirebaseManager.updateMacroStatus(
+                    pumasiRoomCode,
+                    currentUserId,
+                    "force_stopped",
+                    0,
+                    0,
+                    "강제 중지"
+                )
+
+                FirebaseManager.leaveRoom(pumasiRoomCode, currentUserId) { _, _ -> }
+            }
+        }
+
+        isRunningPumasi = false
+        macroQueue.clear()
+        currentQueueIndex = 0
+        pumasiRoomCode = ""  // ⭐ 추가!
+
+        Handler(Looper.getMainLooper()).postDelayed({
+            val intent = packageManager.getLaunchIntentForPackage("com.example.autoairplanemode")
+            intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        }, 500)
+
+        Log.d(TAG, "✅ 강제 중지 완료")
     }
 
-// ========== 🎯 품앗이 시스템 (자기 자신 먼저) ==========
+    private fun deleteRoomSafely(roomCode: String) {
+        try {
+            Log.d(TAG, "🗑️ 품앗이 방 삭제 시도: $roomCode")
 
-    fun startPumasi(targets: List<Triple<String, String, String>>, myUserId: String) {
+            val roomRef = FirebaseDatabase.getInstance()
+                .getReference("rooms")
+                .child(roomCode)
+
+            roomRef.removeValue()
+                .addOnSuccessListener {
+                    Log.d(TAG, "✅ 품앗이 방 삭제 완료: $roomCode")
+                }
+                .addOnFailureListener { e ->
+                    Log.e(TAG, "❌ 방 삭제 실패: ${e.message}")
+                }
+        } catch (e: Exception) {
+            Log.e(TAG, "❌ 방 삭제 예외: ${e.message}")
+        }
+    }
+
+
+    // ========== 솔로/품앗이 시작 ==========
+    fun setSoloInfo(searchKeyword: String, businessName: String, repeatCount: Int) {
+        currentSearchKeyword = searchKeyword
+        currentBusinessName = businessName
+        soloRepeatCount = repeatCount
+        currentSoloRepeat = 1
+        Log.d(TAG, "솔로 설정: $searchKeyword / $businessName / ${repeatCount}회")
+    }
+
+    fun startPumasi(
+        targets: List<Triple<String, String, String>>,
+        myUserId: String,
+        roomCode: String
+    ) {
         currentUserId = myUserId
+        pumasiRoomCode = roomCode
         macroQueue.clear()
 
         val myTarget = targets.find { it.third == myUserId }
@@ -83,15 +185,17 @@ class AutoClickService : AccessibilityService() {
         currentQueueIndex = 0
         isRunningPumasi = true
 
-        android.util.Log.d("NaverCache", "========================================")
-        android.util.Log.d("NaverCache", "🎯 품앗이 시작! (자기 자신 먼저)")
-        android.util.Log.d("NaverCache", "총 타겟 수: ${macroQueue.size}")
-        android.util.Log.d("NaverCache", "========================================")
+        startHeartbeat()
+        startDisconnectCheck()
 
-        macroQueue.forEachIndexed { index, (keyword, businessName, userId) ->
-            val prefix = if (userId == myUserId) "👤 [나]" else "   "
-            android.util.Log.d("NaverCache", "$prefix [$index] $keyword - $businessName")
-        }
+        FirebaseManager.updateMacroStatus(
+            pumasiRoomCode,
+            currentUserId,
+            "running",
+            currentQueueIndex + 1,
+            macroQueue.size,
+            if (macroQueue.isNotEmpty()) macroQueue[0].second else ""
+        )
 
         if (macroQueue.isNotEmpty()) {
             processNextTarget()
@@ -102,35 +206,120 @@ class AutoClickService : AccessibilityService() {
         }
     }
 
-    private fun processNextTarget() {
-        if (currentQueueIndex >= macroQueue.size) {
-            android.util.Log.d("NaverCache", "========================================")
-            android.util.Log.d("NaverCache", "🎉 품앗이 모두 완료!")
-            android.util.Log.d("NaverCache", "========================================")
+    // ========== 하트비트 시스템 ==========
+    private fun startHeartbeat() {
+        if (heartbeatHandler == null) {
+            heartbeatHandler = Handler(Looper.getMainLooper())
+        }
 
+        heartbeatRunnable = object : Runnable {
+            override fun run() {
+                if (isRunningPumasi && pumasiRoomCode.isNotEmpty()) {
+                    FirebaseManager.updateHeartbeat(pumasiRoomCode, currentUserId)
+                    heartbeatHandler?.postDelayed(this, 10000)
+                }
+            }
+        }
+
+        heartbeatHandler?.post(heartbeatRunnable!!)
+    }
+
+    private fun stopHeartbeat() {
+        heartbeatRunnable?.let {
+            heartbeatHandler?.removeCallbacks(it)
+        }
+        heartbeatHandler = null
+        heartbeatRunnable = null
+    }
+
+    private fun startDisconnectCheck() {
+        if (disconnectCheckHandler == null) {
+            disconnectCheckHandler = Handler(Looper.getMainLooper())
+        }
+
+        disconnectCheckRunnable = object : Runnable {
+            override fun run() {
+                if (isRunningPumasi && pumasiRoomCode.isNotEmpty()) {
+                    FirebaseManager.checkDisconnectedUsers(pumasiRoomCode) { disconnectedUserIds ->
+                        handleDisconnectedUsers(disconnectedUserIds)
+                    }
+
+                    disconnectCheckHandler?.postDelayed(this, 15000)
+                }
+            }
+        }
+
+        disconnectCheckHandler?.postDelayed(disconnectCheckRunnable!!, 15000)
+    }
+
+    private fun stopDisconnectCheck() {
+        disconnectCheckRunnable?.let {
+            disconnectCheckHandler?.removeCallbacks(it)
+        }
+        disconnectCheckHandler = null
+        disconnectCheckRunnable = null
+    }
+
+    private fun handleDisconnectedUsers(disconnectedUserIds: List<String>) {
+        if (disconnectedUserIds.isEmpty()) return
+
+        val originalSize = macroQueue.size
+        macroQueue.removeAll { (_, _, userId) ->
+            disconnectedUserIds.contains(userId)
+        }
+        val removedCount = originalSize - macroQueue.size
+
+        if (removedCount > 0) {
             Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "🎉 품앗이 모두 완료!", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this,
+                    "⚠️ 이탈자 ${removedCount}명 감지!\n남은 타겟: ${macroQueue.size}개",
+                    Toast.LENGTH_LONG
+                ).show()
             }
 
-            isRunningPumasi = false
-            macroQueue.clear()
-            currentQueueIndex = 0
+            if (macroQueue.isEmpty()) {
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(
+                        this,
+                        "⚠️ 모든 참가자가 이탈했습니다\n품앗이를 종료합니다",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+
+                stopHeartbeat()
+                stopDisconnectCheck()
+
+                FirebaseManager.updateMacroStatus(
+                    pumasiRoomCode,
+                    currentUserId,
+                    "disconnected",
+                    0,
+                    0,
+                    "모두 이탈"
+                )
+
+                // ✅ 방 삭제 추가!
+                if (pumasiRoomCode.isNotEmpty()) {
+                    deleteRoomSafely(pumasiRoomCode)
+                }
+
+                serviceScope.launch {
+                    closeAllAppsAndFinish()
+                }
+            }
+        }
+    }
+
+    // ========== 품앗이 타겟 처리 ==========
+    private fun processNextTarget() {
+        if (currentQueueIndex >= macroQueue.size) {
+            onMacroComplete()
             return
         }
 
         val (keyword, businessName, userId) = macroQueue[currentQueueIndex]
         val isMyself = userId == currentUserId
-
-        android.util.Log.d("NaverCache", "========================================")
-        android.util.Log.d("NaverCache", "🔄 타겟 처리 [${currentQueueIndex + 1}/${macroQueue.size}]")
-        if (isMyself) {
-            android.util.Log.d("NaverCache", "👤 대상: 나 (자기 자신)")
-        } else {
-            android.util.Log.d("NaverCache", "대상: $userId")
-        }
-        android.util.Log.d("NaverCache", "키워드: $keyword")
-        android.util.Log.d("NaverCache", "업체명: $businessName")
-        android.util.Log.d("NaverCache", "========================================")
 
         Handler(Looper.getMainLooper()).post {
             val targetName = if (isMyself) "나" else userId
@@ -141,61 +330,42 @@ class AutoClickService : AccessibilityService() {
             ).show()
         }
 
-        setSearchInfo(keyword, businessName)
+        currentSearchKeyword = keyword
+        currentBusinessName = businessName
 
         Handler(Looper.getMainLooper()).postDelayed({
             startPlaceTest()
         }, randomDelayMs(1800, 2200))
     }
 
-    private fun onMacroComplete() {
-        android.util.Log.d("NaverCache", "✅ 매크로 완료")
-
-        if (!isRunningPumasi) {
-            android.util.Log.d("NaverCache", "단독 실행 모드 - 종료")
-            return
-        }
-
-        currentQueueIndex++
-
-        android.util.Log.d("NaverCache", "다음 타겟으로 이동: $currentQueueIndex / ${macroQueue.size}")
-
-        if (currentQueueIndex < macroQueue.size) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                android.util.Log.d("NaverCache", "다음 타겟 시작")
-                processNextTarget()
-            }, randomDelayMs(2800, 3200))
-        } else {
-            android.util.Log.d("NaverCache", "========================================")
-            android.util.Log.d("NaverCache", "🎉 품앗이 모두 완료!")
-            android.util.Log.d("NaverCache", "========================================")
-
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "🎉 품앗이 모두 완료!", Toast.LENGTH_LONG).show()
-            }
-
-            isRunningPumasi = false
-            macroQueue.clear()
-            currentQueueIndex = 0
-        }
-    }
-
-    // ========== 🚀 메인 시작 함수 ==========
     fun startPlaceTest() {
+        isRunning = true
+
+        Log.d(TAG, "🚀 매크로 시작!")
         Handler(Looper.getMainLooper()).post {
             Toast.makeText(this, "✅ NOTP 매크로 시작!", Toast.LENGTH_SHORT).show()
         }
 
-        android.util.Log.d("NaverCache", "========================================")
-        android.util.Log.d("NaverCache", "🚀 NOTP 매크로 시작")
-        android.util.Log.d("NaverCache", "========================================")
-
-        toggleAirplaneMode()
+        macroJob = serviceScope.launch {
+            try {
+                toggleAirplaneMode()
+            } catch (e: CancellationException) {
+                Log.d(TAG, "❌ 매크로 취소됨")
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this@AutoClickService, "❌ 매크로 취소됨", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "❌ 매크로 오류", e)
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this@AutoClickService, "❌ 오류: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
-// ========== Phase 1: 비행기 모드 ==========
-
-    private fun toggleAirplaneMode() {
+    // ========== Phase 1: 비행기 모드 ==========
+    private suspend fun toggleAirplaneMode() {
+        Log.d(TAG, "📶 Phase 1 시작")
         Handler(Looper.getMainLooper()).post {
             Toast.makeText(this, "📶 Phase 1: 비행기 모드 시작", Toast.LENGTH_SHORT).show()
         }
@@ -204,54 +374,203 @@ class AutoClickService : AccessibilityService() {
         intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
         startActivity(intent)
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            clickAirplaneModeSwitch()
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "🛫 비행기 모드 ON (5%)", Toast.LENGTH_SHORT).show()
-            }
-
-            val delay1 = randomDelay(7, 9)
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickAirplaneModeSwitch()
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "🛬 비행기 모드 OFF (10%)", Toast.LENGTH_SHORT).show()
-                }
-
-                Handler(Looper.getMainLooper()).postDelayed({
-                    performGlobalAction(GLOBAL_ACTION_BACK)
-                    performGlobalAction(GLOBAL_ACTION_BACK)
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "✅ Phase 1 완료 (15%)", Toast.LENGTH_SHORT).show()
-                    }
-
-                    val delay2 = randomDelay(2, 4)
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        launchNaverAndClearCache()
-                    }, delay2)
-
-                }, randomDelayMs(1800, 2200))
-
-            }, delay1)
-
-        }, randomDelayMs(1800, 2200))
+        delay(randomDelayMs(1800, 2200))
+        turnOnAirplaneModeBySwitch()
     }
 
-    private fun clickAirplaneModeSwitch() {
-        if (findAndClickByText("비행기 모드") ||
-            findAndClickByText("비행기모드") ||
-            findAndClickByDescription("비행기 모드")) {
-            android.util.Log.d("AutoClick", "✅ 비행기 모드 스위치 노드 검색 성공")
+    private suspend fun turnOnAirplaneModeBySwitch() {
+        val rootNode = rootInActiveWindow
+        if (rootNode != null) {
+            val switchNode = findSwitchByResourceId(rootNode)
+                ?: findSwitchByDescription(rootNode, "사용 안 함")
+
+            if (switchNode != null) {
+                val isCurrentlyOff = !switchNode.isChecked
+
+                if (isCurrentlyOff) {
+                    Log.d(TAG, "🛫 비행기 모드 ON")
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(this, "🛫 비행기 모드 ON (5%)", Toast.LENGTH_SHORT).show()
+                    }
+
+                    clickNode(switchNode)
+
+                    val delayTime = randomDelay(6, 8)
+                    delay(delayTime)
+
+                    turnOffAirplaneModeBySwitch()
+
+                } else {
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(this, "⚠️ 이미 ON 상태, OFF로 변경", Toast.LENGTH_SHORT).show()
+                    }
+
+                    clickNode(switchNode)
+
+                    delay(randomDelayMs(1800, 2200))
+                    turnOnAirplaneModeBySwitch()
+                }
+
+                rootNode.recycle()
+
+            } else {
+                rootNode.recycle()
+                fallbackAirplaneModeToggle()
+            }
+
         } else {
-            val switchX = (screenWidth * 0.5).toInt()
-            val switchY = (screenHeight * 0.167).toInt()
-            android.util.Log.d("AutoClick", "⚠️ 비행기 모드 스위치 좌표 사용: ($switchX, $switchY)")
-            performClick(switchX, switchY)
+            fallbackAirplaneModeToggle()
         }
     }
 
-// ========== Phase 2: 캐시 삭제 ==========
+    private suspend fun turnOffAirplaneModeBySwitch() {
+        val rootNode = rootInActiveWindow
+        if (rootNode != null) {
+            val switchNode = findSwitchByResourceId(rootNode)
+                ?: findSwitchByDescription(rootNode, "사용 중")
 
-    private fun launchNaverAndClearCache() {
+            if (switchNode != null) {
+                val isCurrentlyOn = switchNode.isChecked
+
+                if (isCurrentlyOn) {
+                    clickNode(switchNode)
+
+                    Log.d(TAG, "🛬 비행기 모드 OFF")
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(this, "🛬 비행기 모드 OFF (10%)", Toast.LENGTH_SHORT).show()
+                    }
+
+                    delay(randomDelayMs(1800, 2200))
+                    waitForDataModeEnabled()
+
+                } else {
+                    delay(1000)
+                    turnOffAirplaneModeBySwitch()
+                }
+
+                rootNode.recycle()
+
+            } else {
+                rootNode.recycle()
+                delay(randomDelayMs(1800, 2200))
+                waitForDataModeEnabled()
+            }
+
+        } else {
+            delay(randomDelayMs(1800, 2200))
+            waitForDataModeEnabled()
+        }
+    }
+
+    private suspend fun waitForDataModeEnabled() {
+        val rootNode = rootInActiveWindow
+        if (rootNode != null) {
+            val switchNode = findSwitchByResourceId(rootNode)
+                ?: findSwitchByDescription(rootNode, "사용 안 함")
+
+            if (switchNode != null && !switchNode.isChecked) {
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✅ 데이터 모드 복귀 완료", Toast.LENGTH_SHORT).show()
+                }
+
+                rootNode.recycle()
+
+                delay(3000)
+                finishAirplaneMode()
+
+            } else {
+                rootNode.recycle()
+                delay(1000)
+                waitForDataModeEnabled()
+            }
+
+        } else {
+            delay(3000)
+            finishAirplaneMode()
+        }
+    }
+
+    private fun findSwitchByResourceId(rootNode: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val resourceId = "com.android.settings:id/sesl_switchbar_switch"
+        return findNodeByResourceIdRecursive(rootNode, resourceId)
+    }
+
+    private fun findSwitchByDescription(rootNode: AccessibilityNodeInfo, description: String): AccessibilityNodeInfo? {
+        return findSwitchByDescRecursive(rootNode, description)
+    }
+
+    private fun findSwitchByDescRecursive(node: AccessibilityNodeInfo, description: String): AccessibilityNodeInfo? {
+        val className = node.className?.toString() ?: ""
+        val nodeDesc = node.contentDescription?.toString() ?: ""
+
+        if ((className.contains("Switch") || className.contains("Toggle")) &&
+            nodeDesc.contains(description, ignoreCase = true)) {
+            return node
+        }
+
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i)
+            if (child != null) {
+                val result = findSwitchByDescRecursive(child, description)
+                if (result != null) {
+                    child.recycle()
+                    return result
+                }
+                child.recycle()
+            }
+        }
+
+        return null
+    }
+
+    private suspend fun fallbackAirplaneModeToggle() {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "⚠️ Switch 못 찾음, 좌표 사용", Toast.LENGTH_SHORT).show()
+        }
+
+        val switchX = (screenWidth * 0.5).toInt()
+        val switchY = (screenHeight * 0.167).toInt()
+
+        performClick(switchX, switchY)
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "🛫 비행기 모드 ON (5%)", Toast.LENGTH_SHORT).show()
+        }
+
+        val delayTime = randomDelay(7, 9)
+        delay(delayTime)
+
+        performClick(switchX, switchY)
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "🛬 비행기 모드 OFF (10%)", Toast.LENGTH_SHORT).show()
+        }
+
+        delay(randomDelayMs(1800, 2200))
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "✅ Phase 1 완료 (15%)", Toast.LENGTH_SHORT).show()
+        }
+
+        delay(3000)
+        finishAirplaneMode()
+    }
+
+    private suspend fun finishAirplaneMode() {
+        Log.d(TAG, "✅ Phase 1 완료")
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "✅ Phase 1 완료 (15%)", Toast.LENGTH_SHORT).show()
+        }
+
+        performGlobalAction(GLOBAL_ACTION_BACK)
+
+        delay(2000)
+        launchNaverAndClearCache()
+    }
+
+    // ========== Phase 2: 캐시 삭제 ==========
+    private suspend fun launchNaverAndClearCache() {
+        Log.d(TAG, "🗑️ Phase 2 시작")
         Handler(Looper.getMainLooper()).post {
             Toast.makeText(this, "🗑️ Phase 2: 캐시 삭제 시작", Toast.LENGTH_SHORT).show()
         }
@@ -261,832 +580,1909 @@ class AutoClickService : AccessibilityService() {
             if (intent != null) {
                 intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 startActivity(intent)
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "📱 네이버 앱 실행 (17%)", Toast.LENGTH_SHORT).show()
-                }
-
-                val delay = randomDelay(2, 4)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    clickDrawer()
-                }, delay)
             } else {
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "네이버 앱을 찾을 수 없습니다", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "❌ 네이버 앱 없음", Toast.LENGTH_SHORT).show()
                 }
+                return
             }
-        } catch (e: Exception) {
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "네이버 앱 실행 실패: ${e.message}", Toast.LENGTH_SHORT).show()
+
+            delay(randomDelayMs(3000, 4000))
+
+            if (!waitForNaverHome()) {
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "❌ 네이버 로딩 실패", Toast.LENGTH_SHORT).show()
+                }
+                return
             }
-        }
-    }
 
-    private fun clickDrawer() {
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "🏠 바로가기 클릭 (20%)", Toast.LENGTH_SHORT).show()
-        }
+            delay(randomDelayMs(5000, 7000))
 
-        if (findAndClickLeftTopImage() ||
-            findAndClickByText("확장 영역") ||
-            findAndClickByDescription("확장 영역") ||
-            findAndClickByDescription("drawer")) {
+            var shortcutSuccess = false
 
-            val delay = randomDelay(1, 2)
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickSettings()
-            }, delay)
-        } else {
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "바로가기를 찾을 수 없습니다", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
+            for (attempt in 1..5) {
+                Log.d(TAG, "🔍 바로가기 클릭 시도 ${attempt}/5")
 
-    private fun clickSettings() {
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "⚙️ 설정 클릭 (23%)", Toast.LENGTH_SHORT).show()
-        }
+                if (!clickShortcut()) {
+                    Log.d(TAG, "⚠️ 바로가기 못 찾음 (${attempt}/5)")
+                    delay(randomDelayMs(1000, 2000))
+                    continue
+                }
 
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val drawerTextNode = findNodeByText(rootNode, "바로가기")
+                Log.d(TAG, "✅ 바로가기 클릭 성공!")
 
-            if (drawerTextNode != null) {
-                val rect = Rect()
-                drawerTextNode.getBoundsInScreen(rect)
-                val drawerCenterY = rect.centerY()
+                delay(randomDelayMs(1000, 2000))
 
-                val settingsX = if (screenWidth == 1440) {
-                    1180
+                if (waitForShortcutPage()) {
+                    shortcutSuccess = true
+                    break
                 } else {
-                    (screenWidth * 0.819).toInt()
+                    delay(randomDelayMs(500, 1000))
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+
+                    delay(randomDelayMs(1000, 2000))
                 }
+            }
 
-                val settingsY = drawerCenterY
+            if (!shortcutSuccess) {
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "❌ 바로가기 진입 실패", Toast.LENGTH_SHORT).show()
+                }
+                return
+            }
 
-                performClick(settingsX, settingsY)
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickSettings()) return
+
+            delay(randomDelayMs(1000, 3000))
+
+            if (!waitForSettingsPage()) return
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickCacheDelete()) return
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickConfirm()) return
+
+            delay(randomDelayMs(2000, 4000))
+
+            if (!clickInternetHistory()) return
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!waitForInternetHistoryPage()) return
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickVisitUrlDelete()) return
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickFullDelete()) {
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "⚠️ 방문 기록 없음 (건너뛰기)", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickExternalCookieDelete()) return
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickDeleteButton()) return
+
+            delay(randomDelayMs(2000, 3000))
+
+            clickBackButton()
+
+            delay(randomDelayMs(1500, 2500))
+
+            clickBackButton()
+
+            delay(randomDelayMs(1500, 2500))
+
+            Log.d(TAG, "✅ Phase 2 완료")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "✅ Phase 2 완료 (38%)", Toast.LENGTH_SHORT).show()
+            }
+
+            clickAllTabsOpen()
+
+        } catch (e: Exception) {
+            Log.e(TAG, "❌ Phase 2 오류", e)
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "❌ Phase 2 오류: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // ========== Phase 2 헬퍼 함수들 ==========
+
+    private suspend fun waitForNaverHome(): Boolean {
+        val maxAttempts = 30
+        for (i in 1..maxAttempts) {
+            val rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                delay(500)
+                continue
+            }
+
+            var found = false
+
+            try {
+                found = findNodeByTextExact(rootNode, "홈") != null ||
+                        findNodeByTextExact(rootNode, "투데이") != null ||
+                        findNodeByTextExact(rootNode, "클립") != null ||
+                        findNodeByTextExact(rootNode, "마이") != null
+            } finally {
                 rootNode.recycle()
-
-            } else {
-                rootNode.recycle()
-                val settingsX = (screenWidth * 0.819).toInt()
-                val settingsY = (screenHeight * 0.094).toInt()
-                performClick(settingsX, settingsY)
             }
-        } else {
-            val settingsX = (screenWidth * 0.819).toInt()
-            val settingsY = (screenHeight * 0.094).toInt()
-            performClick(settingsX, settingsY)
+
+            if (found) return true
+
+            delay(500)
         }
 
-        val delay = randomDelay(1, 2)
-        Handler(Looper.getMainLooper()).postDelayed({
-            findAndClickCacheDelete()
-        }, delay)
+        return false
     }
 
-    private fun findAndClickCacheDelete() {
-        logAllText("캐시삭제찾기")
-
-        if (findAndClickByText("캐시 삭제") ||
-            findAndClickByText("캐시삭제") ||
-            findAndClickByText("캐시 지우기")) {
-
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "🗑️ 캐시 삭제 클릭 (26%)", Toast.LENGTH_SHORT).show()
-            }
-
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickCacheDeleteConfirm()
-            }, randomDelayMs(900, 1100))
-        } else {
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "캐시 삭제 메뉴를 찾을 수 없습니다", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun clickCacheDeleteConfirm() {
-        logAllText("확인버튼찾기")
-
-        if (findAndClickByText("확인") ||
-            findAndClickByText("OK") ||
-            findAndClickByText("삭제")) {
-
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "✅ 확인 클릭 (29%)", Toast.LENGTH_SHORT).show()
-            }
-
-            val delay = randomDelay(1, 2)
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickInternetHistory()
-            }, delay)
-        } else {
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "확인 버튼 없음, 다음 단계로", Toast.LENGTH_SHORT).show()
-            }
-            val delay = randomDelay(1, 2)
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickInternetHistory()
-            }, delay)
-        }
-    }
-
-    private fun clickInternetHistory() {
-        logAllText("인터넷사용기록찾기")
-
-        if (findAndClickByText("인터넷 사용 기록") ||
-            findAndClickByText("인터넷사용기록") ||
-            findAndClickByText("사용 기록") ||
-            findAndClickByText("검색 기록")) {
-
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "📜 인터넷 기록 클릭 (31%)", Toast.LENGTH_SHORT).show()
-            }
-
-            val delay = randomDelay(1, 2)
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickExternalCookieDelete()
-            }, delay)
-
-        } else {
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "인터넷 사용 기록을 찾을 수 없습니다", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun clickExternalCookieDelete() {
-        logAllText("외부쿠키찾기")
-
-        if (findAndClickByText("외부 쿠키 삭제") ||
-            findAndClickByText("외부 쿠키") ||
-            findAndClickByText("쿠키 삭제") ||
-            findAndClickByText("쿠키")) {
-
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "🍪 쿠키 삭제 클릭 (33%)", Toast.LENGTH_SHORT).show()
-            }
-
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickDeleteButton()
-            }, randomDelayMs(900, 1100))
-
-        } else {
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "외부 쿠키 삭제를 찾을 수 없습니다", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun clickDeleteButton() {
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "🗑️ 삭제 버튼 클릭", Toast.LENGTH_SHORT).show()
-        }
-
+    private suspend fun clickShortcut(): Boolean {
         val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val deleteButton = findDeleteButtonByCancelButton(rootNode)
 
-            if (deleteButton != null) {
-                clickNode(deleteButton)
-                rootNode.recycle()
-            } else {
-                rootNode.recycle()
-                val deleteX = (screenWidth * 0.826).toInt()
-                val deleteY = (screenHeight * 0.550).toInt()
-                performClick(deleteX, deleteY)
-            }
-        } else {
-            val deleteX = (screenWidth * 0.826).toInt()
-            val deleteY = (screenHeight * 0.550).toInt()
-            performClick(deleteX, deleteY)
+        if (rootNode == null) {
+            Log.d(TAG, "❌ rootInActiveWindow null")
+            return false
         }
 
-        val delay = randomDelay(1, 2)
-        Handler(Looper.getMainLooper()).postDelayed({
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByResourceIdRecursive(
+                rootNode,
+                "com.nhn.android.search:id/slideMenuView"
+            )
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+
+                val width = bounds.width()
+                val height = bounds.height()
+
+                Log.d(TAG, "✅ slideMenuView 발견: ${bounds.toShortString()}")
+                Log.d(TAG, "📏 크기: ${width}x${height}")
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            } else {
+                Log.d(TAG, "❌ slideMenuView 못 찾음")
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null) {
+            return false
+        }
+
+        val width = bounds.width()
+        val height = bounds.height()
+
+        if (width == 0 || height == 0) {
+            Log.e(TAG, "❌ Bounds가 0x0! 클릭 불가")
+            return false
+        }
+
+        if (width < 50 || height < 50) {
+            Log.d(TAG, "⚠️ 작은 버튼 (${width}x${height}), 중심점 클릭")
+            performClick(bounds.centerX(), bounds.centerY())
+            return true
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private fun clickBackButton(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByResourceIdRecursive(
+                rootNode,
+                "com.nhn.android.search:id/TitleBackButton"
+            )
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                Log.d(TAG, "✅ 뒤로가기 버튼: ${bounds.toShortString()}")
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private suspend fun waitForShortcutPage(): Boolean {
+        val maxAttempts = 10
+        for (i in 1..maxAttempts) {
+            val rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                delay(500)
+                continue
+            }
+
+            var found1 = false
+            var found2 = false
+
+            try {
+                found1 = findNodeByTextExact(rootNode, "펼쳐보기") != null
+                found2 = findNodeByTextExact(rootNode, "편집") != null
+            } finally {
+                rootNode.recycle()
+            }
+
+            if (found1 && found2) return true
+
+            delay(500)
+        }
+
+        return false
+    }
+
+    private fun clickSettings(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByResourceIdRecursive(
+                rootNode,
+                "com.nhn.android.search:id/headerSettingIconView"
+            )
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                Log.d(TAG, "✅ 설정 버튼: ${bounds.toShortString()}")
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private suspend fun waitForSettingsPage(): Boolean {
+        val maxAttempts = 15
+        for (i in 1..maxAttempts) {
+            val rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                delay(500)
+                continue
+            }
+
+            var found1 = false
+            var found2 = false
+
+            try {
+                found1 = findNodeByTextExact(rootNode, "캐시 삭제") != null
+                found2 = findNodeByTextExact(rootNode, "인터넷 사용 기록") != null
+            } finally {
+                rootNode.recycle()
+            }
+
+            if (found1 && found2) return true
+
+            delay(500)
+        }
+
+        return false
+    }
+
+    private fun clickCacheDelete(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByTextExact(rootNode, "캐시 삭제")
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                Log.d(TAG, "✅ 캐시 삭제: ${bounds.toShortString()}")
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private fun clickConfirm(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByTextExact(rootNode, "확인")
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private fun clickInternetHistory(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByTextExact(rootNode, "인터넷 사용 기록")
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private suspend fun waitForInternetHistoryPage(): Boolean {
+        val maxAttempts = 15
+        for (i in 1..maxAttempts) {
+            val rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                delay(500)
+                continue
+            }
+
+            var found = false
+
+            try {
+                found = findNodeByTextExact(rootNode, "방문 URL 기록 삭제") != null ||
+                        findNodeByTextExact(rootNode, "외부 쿠키 삭제") != null ||
+                        findNodeByTextContains(rootNode, "방문 기록") != null ||
+                        findNodeByTextContains(rootNode, "쿠키") != null
+            } finally {
+                rootNode.recycle()
+            }
+
+            if (found) return true
+
+            delay(500)
+        }
+
+        return false
+    }
+
+    private fun clickVisitUrlDelete(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByTextExact(rootNode, "방문 URL 기록 삭제")
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private fun clickFullDelete(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        val allNodes = mutableListOf<AccessibilityNodeInfo>()
+
+        try {
+            findAllNodesByTextExact(rootNode, "전체 삭제", allNodes)
+
+            if (allNodes.isEmpty()) {
+                return false
+            }
+
+            var targetNode: AccessibilityNodeInfo? = null
+            var targetBounds: Rect? = null
+
+            for (node in allNodes) {
+                val parent = node.parent
+                if (parent != null) {
+                    val parentText = parent.text?.toString() ?: ""
+                    val shouldExclude = parentText.contains("방문 기록이 전체 삭제됩니다")
+
+                    if (!shouldExclude) {
+                        targetNode = node
+                        targetBounds = Rect()
+                        node.getBoundsInScreen(targetBounds)
+                        parent.recycle()
+                        break
+                    }
+                    parent.recycle()
+                }
+            }
+
+            allNodes.forEach {
+                if (it != targetNode && it != rootNode) {
+                    try {
+                        it.recycle()
+                    } catch (e: IllegalStateException) {
+                        // 이미 recycle됨
+                    }
+                }
+            }
+
+            if (targetNode == null || targetBounds == null) {
+                return false
+            }
+
+            Log.d(TAG, "✅ 전체 삭제 버튼: ${targetBounds.toShortString()}")
+
+            if (targetBounds.width() == 0 || targetBounds.height() == 0) {
+                return false
+            }
+
+            performClickInBounds(targetBounds)
+            return true
+
+        } finally {
+            rootNode.recycle()
+        }
+    }
+
+    private fun clickExternalCookieDelete(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByTextExact(rootNode, "외부 쿠키 삭제")
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private fun clickDeleteButton(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        val allNodes = mutableListOf<AccessibilityNodeInfo>()
+
+        try {
+            findAllNodesByTextExact(rootNode, "삭제", allNodes)
+
+            if (allNodes.isEmpty()) {
+                return false
+            }
+
+            val excludeTexts = listOf(
+                "외부 쿠키 삭제",
+                "브라우저에 저장된 사용자 정보와 입력했던 텍스트 정보가 삭제됩니다",
+                "삭제하시겠습니까"
+            )
+
+            var targetNode: AccessibilityNodeInfo? = null
+            var targetBounds: Rect? = null
+
+            for (node in allNodes) {
+                val parent = node.parent
+                val nodeText = node.text?.toString() ?: ""
+
+                if (parent != null) {
+                    val parentText = parent.text?.toString() ?: ""
+
+                    val isExcluded = excludeTexts.any { exclude ->
+                        parentText.contains(exclude) || nodeText.contains(exclude)
+                    }
+
+                    if (!isExcluded) {
+                        targetNode = node
+                        targetBounds = Rect()
+                        node.getBoundsInScreen(targetBounds)
+                        parent.recycle()
+                        break
+                    }
+                    parent.recycle()
+                } else {
+                    val isExcluded = excludeTexts.any { exclude ->
+                        nodeText.contains(exclude)
+                    }
+
+                    if (!isExcluded) {
+                        targetNode = node
+                        targetBounds = Rect()
+                        node.getBoundsInScreen(targetBounds)
+                        break
+                    }
+                }
+            }
+
+            allNodes.forEach {
+                if (it != targetNode && it != rootNode) {
+                    try {
+                        it.recycle()
+                    } catch (e: IllegalStateException) {
+                        // 이미 recycle됨
+                    }
+                }
+            }
+
+            if (targetNode == null || targetBounds == null) {
+                return false
+            }
+
+            Log.d(TAG, "✅ 삭제 버튼: ${targetBounds.toShortString()}")
+
+            if (targetBounds.width() == 0 || targetBounds.height() == 0) {
+                return false
+            }
+
+            performClickInBounds(targetBounds)
+            return true
+
+        } finally {
+            rootNode.recycle()
+        }
+    }
+
+    // ========== Phase 3: 탭 정리 ==========
+    private suspend fun clickAllTabsOpen() {
+        try {
+            Log.d(TAG, "📑 Phase 3 시작")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "📑 Phase 3: 탭 정리 시작", Toast.LENGTH_SHORT).show()
+            }
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickAllTabsOpenButton()) return
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickCloseAll()) return
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickCloseAllConfirm()) return
+
+            delay(randomDelayMs(1000, 2000))
+
+            if (!clickDone()) return
+
+            delay(randomDelayMs(1000, 2000))
+
             performGlobalAction(GLOBAL_ACTION_BACK)
 
-            Handler(Looper.getMainLooper()).postDelayed({
-                performGlobalAction(GLOBAL_ACTION_BACK)
+            delay(randomDelayMs(1000, 2000))
+
+            Log.d(TAG, "✅ Phase 3 완료")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "✅ Phase 3 완료 (52%)", Toast.LENGTH_SHORT).show()
+            }
+
+            clickSearchBar()
+
+        } catch (e: Exception) {
+            Log.e(TAG, "❌ Phase 3 오류", e)
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "❌ Phase 3 실패", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun clickAllTabsOpenButton(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByResourceIdRecursive(
+                rootNode,
+                "com.nhn.android.search:id/headerOpenPageIconView"
+            )
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private fun clickCloseAll(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByTextExact(rootNode, "모두 닫기")
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    private fun clickCloseAllConfirm(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        val allNodes = mutableListOf<AccessibilityNodeInfo>()
+
+        try {
+            findAllNodesByTextExact(rootNode, "모두 닫기", allNodes)
+
+            if (allNodes.isEmpty()) {
+                return false
+            }
+
+            var targetNode: AccessibilityNodeInfo? = null
+            var targetBounds: Rect? = null
+
+            for (node in allNodes) {
+                val parent = node.parent
+                if (parent != null) {
+                    val parentText = parent.text?.toString() ?: ""
+                    val shouldExclude = parentText.contains("페이지를 모두 닫으시겠습니까")
+
+                    if (!shouldExclude) {
+                        targetNode = node
+                        targetBounds = Rect()
+                        node.getBoundsInScreen(targetBounds)
+                        parent.recycle()
+                        break
+                    }
+                    parent.recycle()
+                }
+            }
+
+            allNodes.forEach {
+                if (it != targetNode && it != rootNode) {
+                    try {
+                        it.recycle()
+                    } catch (e: IllegalStateException) {
+                        // 이미 recycle됨
+                    }
+                }
+            }
+
+            if (targetNode == null || targetBounds == null) {
+                return false
+            }
+
+            if (targetBounds.width() == 0 || targetBounds.height() == 0) {
+                return false
+            }
+
+            performClickInBounds(targetBounds)
+            return true
+
+        } finally {
+            rootNode.recycle()
+        }
+    }
+
+    private fun clickDone(): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var bounds: Rect? = null
+
+        try {
+            val node = findNodeByTextExact(rootNode, "완료")
+
+            if (node != null) {
+                bounds = Rect()
+                node.getBoundsInScreen(bounds)
+
+                if (node != rootNode) {
+                    node.recycle()
+                }
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) {
+            return false
+        }
+
+        performClickInBounds(bounds)
+        return true
+    }
+
+    // ========== Phase 4: 검색 및 플레이스 ==========
+
+    private suspend fun clickSearchBar() {
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "🔍 Phase 4: 검색창 활성화 시작")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "🔍 검색창 활성화 중 (52%)", Toast.LENGTH_SHORT).show()
+        }
+
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 1단계: 검색창 클릭 (searchBarRootView)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        val rootNode = rootInActiveWindow
+        if (rootNode != null) {
+            val searchBarNode = findNodeByResourceIdRecursive(
+                rootNode,
+                "com.nhn.android.search:id/searchBarRootView"
+            )
+
+            if (searchBarNode != null) {
+                Log.d(TAG, "✅ 검색창 발견!")
+
+                val bounds = Rect()
+                searchBarNode.getBoundsInScreen(bounds)
 
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "✅ Phase 2 완료 (35%)", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "🖱️ 검색창 클릭!", Toast.LENGTH_SHORT).show()
                 }
 
-                Handler(Looper.getMainLooper()).postDelayed({
-                    clickAllTabsOpen()
-                }, randomDelayMs(900, 1100))
+                Log.d(TAG, "🖱️ 검색창 클릭")
+                performClickInBounds(bounds)
 
-            }, randomDelayMs(900, 1100))
-
-        }, delay)
-    }
-
-    private fun findDeleteButtonByCancelButton(rootNode: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val cancelButton = findNodeByTextExact(rootNode, "취소")
-
-        if (cancelButton == null) {
-            return null
+                if (searchBarNode != rootNode) {
+                    searchBarNode.recycle()
+                }
+            } else {
+                Log.d(TAG, "⚠️ 검색창 못 찾음")
+            }
+            rootNode.recycle()
         }
 
-        val cancelRect = Rect()
-        cancelButton.getBoundsInScreen(cancelRect)
-        val cancelCenterY = cancelRect.centerY()
-        val cancelCenterX = cancelRect.centerX()
+        // ✅ 검색창 클릭 후 대기 (2~3초)
+        val delayAfterClick = randomDelayMs(2000, 3000)
+        Log.d(TAG, "⏳ 검색창 클릭 후 대기: ${delayAfterClick}ms")
+        delay(delayAfterClick)
 
-        val deleteButtons = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
-        findAllDeleteNodes(rootNode, deleteButtons)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 2단계: "전체삭제" 찾아서 클릭 (최대 5번)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        var deleteButtonFound = false
 
-        if (deleteButtons.isEmpty()) {
-            return null
-        }
+        for (attempt in 1..5) {
+            Log.d(TAG, "🔍 '전체삭제' 검색 시도 ${attempt}/5")
 
-        for ((node, rect) in deleteButtons) {
-            val deleteCenterY = rect.centerY()
-            val deleteCenterX = rect.centerX()
+            delay(800)
 
-            val yDiff = Math.abs(deleteCenterY - cancelCenterY)
-            val isSameRow = yDiff < (screenHeight * 0.02)
+            val rootNode2 = rootInActiveWindow
+            if (rootNode2 == null) {
+                Log.d(TAG, "❌ rootNode null (${attempt}/5)")
+                continue
+            }
 
-            val xDistance = deleteCenterX - cancelCenterX
-            val isSufficientlyRight = xDistance > (screenWidth * 0.1)
+            val deleteButtonNode = findNodeByTextExact(rootNode2, "전체삭제")
 
-            val isClickable = node.isClickable || node.parent?.isClickable == true
+            if (deleteButtonNode != null) {
+                Log.d(TAG, "✅ '전체삭제' 버튼 발견! (${attempt}번째 시도)")
 
-            if (isSameRow && isSufficientlyRight && isClickable) {
-                return node
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✅ 최근 검색어 삭제 중...", Toast.LENGTH_SHORT).show()
+                }
+
+                Log.d(TAG, "🖱️ '전체삭제' 클릭")
+                clickNode(deleteButtonNode)
+
+                if (deleteButtonNode != rootNode2) {
+                    deleteButtonNode.recycle()
+                }
+                rootNode2.recycle()
+
+                deleteButtonFound = true
+                break
+
+            } else {
+                Log.d(TAG, "❌ '전체삭제' 못 찾음 (${attempt}/5)")
+                rootNode2.recycle()
             }
         }
 
-        return null
-    }
-
-    private fun findAllDeleteNodes(
-        node: AccessibilityNodeInfo,
-        result: MutableList<Pair<AccessibilityNodeInfo, Rect>>
-    ) {
-        val nodeText = node.text?.toString()?.trim() ?: ""
-
-        if (nodeText == "삭제") {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            result.add(Pair(node, rect))
-        }
-
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i)
-            if (child != null) {
-                findAllDeleteNodes(child, result)
+        if (!deleteButtonFound) {
+            Log.d(TAG, "ℹ️ 최근 검색어 없음 (건너뛰기)")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "ℹ️ 최근 검색어 없음", Toast.LENGTH_SHORT).show()
             }
-        }
-    }
+        } else {
+            // ✅ "전체삭제" 클릭 후 대기 (1~2초)
+            val delayBeforeConfirm = randomDelayMs(1000, 2000)
+            Log.d(TAG, "⏳ 확인 버튼 대기: ${delayBeforeConfirm}ms")
+            delay(delayBeforeConfirm)
 
-// ========== Phase 3: 탭 정리 ==========
+            // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+            // 3단계: "확인" 버튼 클릭 (최대 5번)
+            // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+            var confirmButtonClicked = false
 
-    private fun clickAllTabsOpen() {
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "📑 Phase 3: 탭 정리 시작", Toast.LENGTH_SHORT).show()
-            Toast.makeText(this, "📂 모든 탭 열기 (37%)", Toast.LENGTH_SHORT).show()
-        }
+            for (attempt in 1..5) {
+                Log.d(TAG, "🔍 '확인' 검색 시도 ${attempt}/5")
 
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val drawerTextNode = findNodeByText(rootNode, "바로가기")
+                delay(500)
 
-            if (drawerTextNode != null) {
-                val rect = Rect()
-                drawerTextNode.getBoundsInScreen(rect)
-                val drawerCenterY = rect.centerY()
+                val rootNode3 = rootInActiveWindow
+                if (rootNode3 == null) {
+                    Log.d(TAG, "❌ rootNode null (${attempt}/5)")
+                    continue
+                }
 
-                val allTabsX = if (screenWidth == 1440) {
-                    1040
+                val confirmButtonNode = findNodeByTextExact(rootNode3, "확인")
+
+                if (confirmButtonNode != null) {
+                    Log.d(TAG, "✅ '확인' 버튼 발견! (${attempt}번째 시도)")
+
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(this, "✅ 확인 클릭!", Toast.LENGTH_SHORT).show()
+                    }
+
+                    Log.d(TAG, "🖱️ '확인' 클릭")
+                    clickNode(confirmButtonNode)
+
+                    if (confirmButtonNode != rootNode3) {
+                        confirmButtonNode.recycle()
+                    }
+                    rootNode3.recycle()
+
+                    confirmButtonClicked = true
+                    break
+
                 } else {
-                    (screenWidth * 0.722).toInt()
+                    Log.d(TAG, "❌ '확인' 못 찾음 (${attempt}/5)")
+                    rootNode3.recycle()
                 }
-
-                val allTabsY = drawerCenterY
-
-                performClick(allTabsX, allTabsY)
-                rootNode.recycle()
-
-            } else {
-                rootNode.recycle()
-                val allTabsX = (screenWidth * 0.722).toInt()
-                val allTabsY = (screenHeight * 0.094).toInt()
-                performClick(allTabsX, allTabsY)
             }
-        } else {
-            val allTabsX = (screenWidth * 0.722).toInt()
-            val allTabsY = (screenHeight * 0.094).toInt()
-            performClick(allTabsX, allTabsY)
-        }
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            clickCloseAll1()
-        }, randomDelayMs(900, 1100))
-    }
-
-    private fun clickCloseAll1() {
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "🗑️ 모두 닫기 1 (39%)", Toast.LENGTH_SHORT).show()
-        }
-
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val closeAllNode = findNodeByTextExact(rootNode, "모두 닫기")
-
-            if (closeAllNode != null) {
-                clickNode(closeAllNode)
-                rootNode.recycle()
-            } else {
-                rootNode.recycle()
-                performClick(255, 2815)
+            if (!confirmButtonClicked) {
+                Log.d(TAG, "⚠️ '확인' 버튼 못 찾음 (건너뛰기)")
             }
-        } else {
-            performClick(255, 2815)
+
+            // ✅ 확인 클릭 후 대기 (1초)
+            delay(1000)
         }
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            clickCloseAll2()
-        }, randomDelayMs(900, 1100))
-    }
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 4단계: EditText 찾아서 키워드 입력 (최대 10번)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        var editTextFound = false
 
-    private fun clickCloseAll2() {
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "🗑️ 모두 닫기 2 (41%)", Toast.LENGTH_SHORT).show()
-        }
+        for (attempt in 1..10) {
+            Log.d(TAG, "🔍 EditText 검색 시도 ${attempt}/10")
 
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val cancelNode = findNodeByTextExact(rootNode, "취소")
+            delay(1000)
 
-            if (cancelNode != null) {
-                val rect = Rect()
-                cancelNode.getBoundsInScreen(rect)
-                val cancelCenterX = rect.centerX()
-                val cancelCenterY = rect.centerY()
-
-                val closeAllX = cancelCenterX + 250
-                val closeAllY = cancelCenterY
-
-                performClick(closeAllX, closeAllY)
-                rootNode.recycle()
-
-            } else {
-                rootNode.recycle()
-                performClick(1176, 1651)
+            val rootNode4 = rootInActiveWindow
+            if (rootNode4 == null) {
+                Log.d(TAG, "❌ rootNode null (${attempt}/10)")
+                continue
             }
-        } else {
-            performClick(1176, 1651)
-        }
 
-        val delay = randomDelay(1, 2)
-        Handler(Looper.getMainLooper()).postDelayed({
-            clickCloseButton()
-        }, delay)
-    }
+            val editTextNode = findNodeByResourceIdRecursive(
+                rootNode4,
+                "com.nhn.android.search.InAppBrowser:id/search_window_edit"
+            )
 
-    private fun clickCloseButton() {
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "✅ 완료 버튼 클릭 (43%)", Toast.LENGTH_SHORT).show()
-        }
-
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val completeNode = findNodeByTextExact(rootNode, "완료")
-            if (completeNode != null) {
-                clickNode(completeNode)
-                rootNode.recycle()
-            } else {
-                rootNode.recycle()
-                performClick(1325, 225)
-            }
-        } else {
-            performClick(1325, 225)
-        }
-
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "✅ Phase 3 완료 (45%)", Toast.LENGTH_SHORT).show()
-        }
-
-        val delay = randomDelay(1, 2)
-        Handler(Looper.getMainLooper()).postDelayed({
-            clickCloseDrawer()
-        }, delay)
-    }
-
-    private fun clickCloseDrawer() {
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "❌ X 버튼 클릭", Toast.LENGTH_SHORT).show()
-        }
-
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val drawerTextNode = findNodeByText(rootNode, "바로가기")
-
-            if (drawerTextNode != null) {
-                val rect = Rect()
-                drawerTextNode.getBoundsInScreen(rect)
-                val drawerCenterY = rect.centerY()
-
-                val xButtonX = if (screenWidth == 1440) {
-                    1320
-                } else {
-                    (screenWidth * 0.917).toInt()
-                }
-
-                val xButtonY = drawerCenterY
-
-                performClick(xButtonX, xButtonY)
-                rootNode.recycle()
-
-            } else {
-                rootNode.recycle()
-                val xButtonX = (screenWidth * 0.917).toInt()
-                val xButtonY = (screenHeight * 0.094).toInt()
-                performClick(xButtonX, xButtonY)
-            }
-        } else {
-            val xButtonX = (screenWidth * 0.917).toInt()
-            val xButtonY = (screenHeight * 0.094).toInt()
-            performClick(xButtonX, xButtonY)
-        }
-
-        Handler(Looper.getMainLooper()).postDelayed({
-            clickSearchBar()
-        }, randomDelayMs(1800, 2200))
-    }
-
-// ========== 검색 및 플레이스 체류 시작 ==========
-
-    private fun clickSearchBar() {
-        checkPause()
-
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "🔍 검색창 클릭", Toast.LENGTH_SHORT).show()
-        }
-
-        val searchBarX = screenWidth / 2
-        val searchBarY = (screenHeight * 0.202).toInt()
-
-        performClick(searchBarX, searchBarY)
-
-        waitForPageLoadAndExecute("검색어 또는 URL", {
-            typeSearchText()
-        }, initialWaitSeconds = 1, maxWaitSeconds = 10)
-    }
-
-    private fun typeSearchText() {
-        checkPause()
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "검색어 입력: $currentSearchKeyword", Toast.LENGTH_SHORT).show()
-        }
-
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val editTextNode = findEditText(rootNode)
             if (editTextNode != null) {
-                editTextNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━")
+                Log.d(TAG, "✅✅✅ EditText 발견! (${attempt}번째 시도) ✅✅✅")
+                Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━")
 
-                val arguments = android.os.Bundle()
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✅ EditText 발견!", Toast.LENGTH_SHORT).show()
+                }
+
+                delay(500)
+
+                // ✅ 키워드 입력
+                Log.d(TAG, "📝 키워드 입력 시작: $currentSearchKeyword")
+
+                val arguments = Bundle()
                 arguments.putCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                     currentSearchKeyword
                 )
-                editTextNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+                val success = editTextNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
 
-                val rect = Rect()
-                editTextNode.getBoundsInScreen(rect)
-                val keywordCenterY = rect.centerY()
+                Log.d(TAG, "📝 ACTION_SET_TEXT 결과: $success")
 
-                Handler(Looper.getMainLooper()).postDelayed({
-                    val searchButtonX = if (screenWidth == 1440) {
-                        1270
-                    } else {
-                        (screenWidth * 0.882).toInt()
-                    }
+                if (editTextNode != rootNode4) {
+                    editTextNode.recycle()
+                }
+                rootNode4.recycle()
 
-                    val searchButtonY = keywordCenterY
+                editTextFound = true
 
-                    performClick(searchButtonX, searchButtonY)
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✅ 검색어 입력 완료!", Toast.LENGTH_SHORT).show()
+                }
 
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "🔍 검색 버튼 클릭!", Toast.LENGTH_SHORT).show()
-                    }
+                delay(1500)
 
-                    waitForPageLoadAndExecute("플레이스", {
-                        findAndClickPlace()
-                    }, initialWaitSeconds = 5, maxWaitSeconds = 10)
+                Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+                Log.d(TAG, "✅ clickSearchBar() 완료")
+                Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
-                }, randomDelayMs(900, 1100))
+                // ✅ pressEnter() 호출
+                pressEnter()
+                return
 
             } else {
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "검색창을 찾을 수 없습니다", Toast.LENGTH_SHORT).show()
+                Log.d(TAG, "❌ EditText 못 찾음 (${attempt}/10)")
+                rootNode4.recycle()
+
+                if (attempt % 3 == 0 && attempt < 10) {
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(
+                            this,
+                            "⏳ EditText 로딩 중... (${attempt}/10)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }
-            rootNode.recycle()
         }
+
+        // ❌ 10초 타임아웃
+        Log.e(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.e(TAG, "❌❌❌ EditText 10초 타임아웃! ❌❌❌")
+        Log.e(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "❌ 검색창 감지 실패", Toast.LENGTH_SHORT).show()
+        }
+
+        closeAllAppsAndFinish()
     }
 
-    private fun findAndClickPlace() {
-        checkPause()
-        logAllText("플레이스찾기")
+    private suspend fun pressEnter() {
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "🔍 pressEnter() 시작")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
-        val rootNode = rootInActiveWindow ?: return
-        val placeNode = findNodeByTextOnly(rootNode, "플레이스")
-            ?: findNodeByTextOnly(rootNode, "PLACE")
-            ?: findNodeByTextOnly(rootNode, "Place")
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "🔍 검색 버튼 클릭 (56%)", Toast.LENGTH_SHORT).show()
+        }
 
-        if (placeNode != null) {
-            val placeRect = Rect()
-            placeNode.getBoundsInScreen(placeRect)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 1단계: 검색 버튼 클릭 (최대 5번 재시도)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        var searchButtonClicked = false
 
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "플레이스 발견!", Toast.LENGTH_SHORT).show()
+        for (attempt in 1..5) {
+            Log.d(TAG, "🔍 검색 버튼 검색 시도 ${attempt}/5")
+
+            delay(500)
+
+            val rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                Log.d(TAG, "❌ rootNode null (${attempt}/5)")
+                continue
             }
-            rootNode.recycle()
 
-            val delay = Random.nextLong(500, 1500)
-            Handler(Looper.getMainLooper()).postDelayed({
-                val clickY = placeRect.centerY() + 800
-                performClick(screenWidth / 2, clickY)
+            val searchButton = findNodeByResourceIdRecursive(
+                rootNode,
+                "com.nhn.android.search.InAppBrowser:id/search_window_search_button"
+            )
+
+            if (searchButton != null) {
+                Log.d(TAG, "✅ 검색 버튼 발견! (${attempt}번째 시도)")
+
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "플레이스 진입", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "✅ 검색 버튼 클릭!", Toast.LENGTH_SHORT).show()
                 }
 
-                waitForPageLoadAndExecute("목록보기", {
-                    findAndClickListView()
-                }, initialWaitSeconds = 3, maxWaitSeconds = 10)
+                // ⭐ 범위 내 랜덤 클릭
+                val bounds = Rect()
+                searchButton.getBoundsInScreen(bounds)
 
-            }, delay)
-        } else {
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "플레이스를 찾을 수 없습니다", Toast.LENGTH_SHORT).show()
+                Log.d(TAG, "🖱️ 검색 버튼 랜덤 클릭 실행")
+                performClickInBounds(bounds)
+
+                if (searchButton != rootNode) {
+                    searchButton.recycle()
+                }
+                rootNode.recycle()
+
+                searchButtonClicked = true
+                break
+
+            } else {
+                Log.d(TAG, "❌ 검색 버튼 못 찾음 (${attempt}/5)")
+                rootNode.recycle()
             }
-            rootNode.recycle()
         }
+
+        if (!searchButtonClicked) {
+            Log.d(TAG, "⚠️ 검색 버튼 5번 재시도 실패")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "⚠️ 검색 버튼 못 찾음", Toast.LENGTH_SHORT).show()
+            }
+
+            // ✅ 실패 시에도 다음 단계 진행
+        }
+
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 2단계: 검색 결과 로딩 대기 (4~6초)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        val searchDelay = randomDelayMs(4000, 6000)
+        Log.d(TAG, "⏳ 검색 결과 로딩 대기: ${searchDelay}ms")
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "⏳ 검색 결과 로딩 중 (4~6초)...", Toast.LENGTH_SHORT).show()
+        }
+
+        delay(searchDelay)
+
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "✅ pressEnter() 완료")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        // ✅ clickPlace() 호출
+        clickPlace()
     }
 
-    private fun findAndClickListView() {
-        checkPause()
-        logAllText("목록보기찾기")
+    private suspend fun clickPlace() {
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "🎯 clickPlace() 시작")
+        Log.d(TAG, "   - 검색 키워드: $currentSearchKeyword")
+        Log.d(TAG, "   - 업체명: $currentBusinessName")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
-        if (findAndClickByText("목록보기") ||
-            findAndClickByText("목록 보기") ||
-            findAndClickByText("리스트보기") ||
-            findAndClickByText("리스트")) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "🎯 플레이스 영역 검색 중...", Toast.LENGTH_SHORT).show()
+        }
 
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "목록보기 클릭!", Toast.LENGTH_SHORT).show()
+        // ⭐ 초기 딜레이 제거 (이미 pressEnter에서 4~6초 대기했음)
+
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 1단계: "펼쳐서 더보기" 클릭 (최대 5번 재시도)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        Log.d(TAG, "🔍 1단계: '펼쳐서 더보기' 검색 시작")
+
+        var expandButtonClicked = false
+        val maxExpandAttempts = 5
+
+        for (attempt in 1..maxExpandAttempts) {
+            Log.d(TAG, "🔍 '펼쳐서 더보기' 검색 시도 ${attempt}/${maxExpandAttempts}")
+
+            val rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                Log.d(TAG, "⚠️ rootNode null (${attempt}/${maxExpandAttempts})")
+                delay(1000)
+                continue
             }
 
-            val delay = Random.nextLong(500, 1500)
-            Handler(Looper.getMainLooper()).postDelayed({
+            val expandButtonNode = findNodeByText(rootNode, "펼쳐서 더보기")
+
+            if (expandButtonNode != null) {
+                Log.d(TAG, "✅ '펼쳐서 더보기' 발견! (${attempt}번째 시도)")
+
+                // ✅ 발견 후 3~5초 랜덤 대기
+                val waitBeforeClick = randomDelayMs(3000, 5000)
+                Log.d(TAG, "⏳ 클릭 전 안정화 대기: ${waitBeforeClick}ms")
+
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✅ '펼쳐서 더보기' 발견! 대기 중...", Toast.LENGTH_SHORT).show()
+                }
+
+                delay(waitBeforeClick)
+
+                // ✅ 클릭
+                Log.d(TAG, "🖱️ '펼쳐서 더보기' 클릭 실행")
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "🖱️ '펼쳐서 더보기' 클릭!", Toast.LENGTH_SHORT).show()
+                }
+
+                clickNode(expandButtonNode)
+                expandButtonNode.recycle()
+                rootNode.recycle()
+
+                expandButtonClicked = true
+
+                val expandDelay = randomDelayMs(2000, 3000)
+                Log.d(TAG, "⏳ 펼침 후 대기: ${expandDelay}ms")
+                delay(expandDelay)
+
+                break
+
+            } else {
+                Log.d(TAG, "❌ '펼쳐서 더보기' 못 찾음 (${attempt}/${maxExpandAttempts})")
+                rootNode.recycle()
+
+                if (attempt < maxExpandAttempts) {
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(
+                            this,
+                            "⏳ '펼쳐서 더보기' 로딩 중... (${attempt}/${maxExpandAttempts})",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    delay(1000)
+                }
+            }
+        }
+
+        if (!expandButtonClicked) {
+            Log.d(TAG, "ℹ️ '펼쳐서 더보기' 없음 (바로 목록 표시)")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "ℹ️ '펼쳐서 더보기' 없음", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 2단계: "키워드 더보기" 클릭 (최대 10번 재시도)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        val moreButtonText = "$currentSearchKeyword 더보기"
+        Log.d(TAG, "🔍 2단계: '$moreButtonText' 검색 시작")
+
+        var moreButtonClicked = false
+        val maxMoreAttempts = 10
+
+        for (attempt in 1..maxMoreAttempts) {
+            Log.d(TAG, "🔍 '$moreButtonText' 검색 시도 ${attempt}/${maxMoreAttempts}")
+
+            val rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                Log.d(TAG, "⚠️ rootNode null (${attempt}/${maxMoreAttempts})")
+                delay(1000)
+                continue
+            }
+
+            val moreButtonNode = findNodeByText(rootNode, moreButtonText)
+
+            if (moreButtonNode != null) {
+                Log.d(TAG, "✅ '$moreButtonText' 발견! (${attempt}번째 시도)")
+
+                // ✅ 발견 후 3~5초 랜덤 대기
+                val waitBeforeClick = randomDelayMs(3000, 5000)
+                Log.d(TAG, "⏳ 클릭 전 안정화 대기: ${waitBeforeClick}ms")
+
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✅ '$moreButtonText' 발견! 대기 중...", Toast.LENGTH_SHORT).show()
+                }
+
+                delay(waitBeforeClick)
+
+                // ✅ 클릭
+                Log.d(TAG, "🖱️ '$moreButtonText' 클릭 실행")
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "🖱️ '$moreButtonText' 클릭!", Toast.LENGTH_SHORT).show()
+                }
+
+                clickNode(moreButtonNode)
+                moreButtonNode.recycle()
+                rootNode.recycle()
+
+                moreButtonClicked = true
+
+                val delayAfterClick = randomDelayMs(3000, 5000)
+                Log.d(TAG, "⏳ 목록 페이지 로딩 대기: ${delayAfterClick}ms")
+
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "⏳ 목록 페이지 로딩 중...", Toast.LENGTH_SHORT).show()
+                }
+
+                delay(delayAfterClick)
+
+                Log.d(TAG, "✅ 목록 페이지 진입 완료!")
+                Log.d(TAG, "🔍 업체명 검색 시작: $currentBusinessName")
+
                 swipeAttempts = 0
                 findAndClickBusinessName()
-            }, delay)
-        } else {
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "목록보기를 찾을 수 없습니다", Toast.LENGTH_SHORT).show()
+                return
+
+            } else {
+                Log.d(TAG, "❌ '$moreButtonText' 못 찾음 (${attempt}/${maxMoreAttempts})")
+                rootNode.recycle()
+
+                if (attempt < maxMoreAttempts) {
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(
+                            this,
+                            "⏳ '$moreButtonText' 로딩 중... (${attempt}/${maxMoreAttempts})",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    delay(1000)
+                }
             }
         }
+
+        if (!moreButtonClicked) {
+            Log.d(TAG, "⚠️ '$moreButtonText' 10초 타임아웃")
+        }
+
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 3단계: Fallback (화면 중앙 랜덤 클릭)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        Log.d(TAG, "⚠️ Fallback 모드 진입")
+        clickScreenCenterFallback()
     }
 
-    private fun findAndClickBusinessName() {
-        checkPause()
-        logAllText("업체명찾기_시도${swipeAttempts + 1}")
+    private suspend fun clickScreenCenterFallback() {
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "🎯 Fallback: 화면 중앙 랜덤 클릭")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
+        val centerX = screenWidth / 2
+        val minX = (centerX - 400).coerceAtLeast(0)
+        val maxX = (centerX + 400).coerceAtMost(screenWidth)
+
+        val minY = (screenHeight * 0.4).toInt()
+        val maxY = (screenHeight * 0.7).toInt()
+
+        val clickX = Random.nextInt(minX, maxX + 1)
+        val clickY = Random.nextInt(minY, maxY + 1)
+
+        Log.d(TAG, "🎯 랜덤 클릭 좌표: ($clickX, $clickY)")
+        Log.d(TAG, "   - X 범위: $minX ~ $maxX")
+        Log.d(TAG, "   - Y 범위: $minY ~ $maxY")
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "🎯 화면 랜덤 클릭: ($clickX, $clickY)", Toast.LENGTH_SHORT).show()
+        }
+
+        performClick(clickX, clickY)
+
+        // ✅ 클릭 후 대기 시간 증가 (5~7초)
+        val delayAfterClick = randomDelayMs(5000, 7000)
+        Log.d(TAG, "⏳ 클릭 후 대기: ${delayAfterClick}ms")
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "⏳ 페이지 로딩 중 (5~7초)...", Toast.LENGTH_SHORT).show()
+        }
+
+        delay(delayAfterClick)
+
+        Log.d(TAG, "🔍 '목록보기' 버튼 검색 시작")
+        findAndClickListView()
+    }
+
+    private suspend fun findAndClickListView() {
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "📋 findAndClickListView() 시작")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        // ✅ 최대 10번 재시도 (총 10초 대기)
+        val maxAttempts = 10
+        var attempt = 0
+
+        while (attempt < maxAttempts) {
+            attempt++
+
+            Log.d(TAG, "🔍 '목록보기' 검색 시도 ${attempt}/${maxAttempts}")
+
+            val rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                Log.d(TAG, "⚠️ rootNode null (${attempt}/${maxAttempts})")
+                delay(1000)
+                continue
+            }
+
+            val listViewNode = findNodeByText(rootNode, "목록보기")
+
+            if (listViewNode != null) {
+                Log.d(TAG, "✅ '목록보기' 버튼 발견! (${attempt}번째 시도)")
+
+                // ✅ 발견 후 3~5초 랜덤 대기
+                val waitBeforeClick = randomDelayMs(3000, 5000)
+                Log.d(TAG, "⏳ 클릭 전 안정화 대기: ${waitBeforeClick}ms")
+
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✅ '목록보기' 발견! 대기 중...", Toast.LENGTH_SHORT).show()
+                }
+
+                delay(waitBeforeClick)
+
+                // ✅ 클릭
+                Log.d(TAG, "🖱️ '목록보기' 클릭 실행")
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "🖱️ 목록보기 클릭! (62%)", Toast.LENGTH_SHORT).show()
+                }
+
+                clickNode(listViewNode)
+                listViewNode.recycle()
+                rootNode.recycle()
+
+                val delayAfterClick = randomDelayMs(1500, 2500)
+                Log.d(TAG, "⏳ 목록보기 클릭 후 대기: ${delayAfterClick}ms")
+                delay(delayAfterClick)
+
+                Log.d(TAG, "🔍 업체명 검색 시작: $currentBusinessName")
+                swipeAttempts = 0
+                findAndClickBusinessName()
+                return
+
+            } else {
+                Log.d(TAG, "❌ '목록보기' 못 찾음 (${attempt}/${maxAttempts})")
+                rootNode.recycle()
+
+                // ✅ 10번째 시도가 아니면 1초 대기 후 재시도
+                if (attempt < maxAttempts) {
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(
+                            this,
+                            "⏳ 목록보기 로딩 대기 중... (${attempt}/${maxAttempts})",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    delay(1000)
+                }
+            }
+        }
+
+        // ✅ 10번 시도 후에도 못 찾으면
+        Log.d(TAG, "⚠️ '목록보기' 10초 타임아웃")
+        Log.d(TAG, "ℹ️ 바로 업체명 검색 시도")
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "⚠️ 목록보기 없음, 바로 검색 시도", Toast.LENGTH_SHORT).show()
+        }
+
+        swipeAttempts = 0
+        findAndClickBusinessName()
+    }
+
+    private suspend fun findAndClickBusinessName() {
         val rootNode = rootInActiveWindow ?: return
         val businessNode = findNodeByText(rootNode, currentBusinessName)
 
         if (businessNode != null) {
             Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "업체명 발견: $currentBusinessName", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "✅ 업체명 발견: $currentBusinessName (64%)", Toast.LENGTH_SHORT).show()
             }
+
             clickNode(businessNode)
+            businessNode.recycle()
             rootNode.recycle()
 
-            waitForPageLoadAndExecute("홈", {
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "✓ 플레이스 페이지 로딩 완료", Toast.LENGTH_SHORT).show()
-                }
+            delay(randomDelayMs(3000, 6000))
 
-                val delay = randomDelay(3, 6)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    startPlaceStay()
-                }, delay)
-            }, initialWaitSeconds = 3, maxWaitSeconds = 10)
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "✓ 플레이스 페이지 로딩 완료 (66%)", Toast.LENGTH_SHORT).show()
+            }
+
+            val delayTime = randomDelay(3, 6)
+            delay(delayTime)
+
+            startPlaceStay()
 
         } else {
             rootNode.recycle()
 
             if (swipeAttempts < maxSwipeAttempts) {
                 swipeAttempts++
+
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "스와이프 중... (${swipeAttempts}/$maxSwipeAttempts)", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        this,
+                        "🔍 업체 검색 중... (${swipeAttempts}/$maxSwipeAttempts)",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
 
-                val centerX = screenWidth / 2
-                val startY = (screenHeight * 2) / 3
-                val endY = screenHeight / 3
-                performSwipe(centerX, startY, centerX, endY, 400)
-
-                Handler(Looper.getMainLooper()).postDelayed({
-                    findAndClickBusinessName()
-                }, randomDelayMs(900, 1100))
+                performRapidScrollWithSearch()
 
             } else {
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "업체명을 찾을 수 없습니다", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "❌ 업체명을 찾을 수 없습니다", Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
 
-    private fun startPlaceStay() {
-        checkPause()
+    private suspend fun performRapidScrollWithSearch() {
+        val burstCount = Random.nextInt(5, 8)
+
+        for (i in 1..burstCount) {
+            val centerX = screenWidth / 2
+            val startY = (screenHeight * 0.6).toInt()
+            val endY = (screenHeight * 0.4).toInt()
+
+            performSwipe(centerX, startY, centerX, endY, 200)
+
+            delay(randomDelayMs(150, 250))
+
+            if (i % 3 == 0) {
+                val rootNode = rootInActiveWindow
+                if (rootNode != null) {
+                    val businessNode = findNodeByText(rootNode, currentBusinessName)
+
+                    if (businessNode != null) {
+                        Handler(Looper.getMainLooper()).post {
+                            Toast.makeText(
+                                this,
+                                "✅ 조기 발견! (${i}/$burstCount 스크롤)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+
+                        clickNode(businessNode)
+                        businessNode.recycle()
+                        rootNode.recycle()
+
+                        delay(randomDelayMs(3000, 6000))
+
+                        Handler(Looper.getMainLooper()).post {
+                            Toast.makeText(
+                                this,
+                                "✓ 플레이스 페이지 로딩 완료 (66%)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+
+                        val delayTime = randomDelay(3, 6)
+                        delay(delayTime)
+
+                        startPlaceStay()
+                        return
+                    }
+
+                    rootNode.recycle()
+                }
+            }
+        }
+
+        delay(randomDelayMs(300, 500))
+
+        findAndClickBusinessName()
+    }
+
+    // ========== Phase 5: 6개 탭 체류 ==========
+
+    private suspend fun startPlaceStay() {
+        Log.d(TAG, "🎯 Phase 5 시작")
         Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this, "🎯 플레이스 체류 시작!", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "🎯 플레이스 체류 시작! (68%)", Toast.LENGTH_LONG).show()
         }
 
         val tabs = mutableListOf("소식", "사진", "지도", "주변", "리뷰", "홈-정보")
         tabs.shuffle()
 
-        val tabOrder = tabs.joinToString(" → ")
-        android.util.Log.d("NaverCache", "========================================")
-        android.util.Log.d("NaverCache", "📋 탭 순서: $tabOrder")
-        android.util.Log.d("NaverCache", "========================================")
-
         val initialDelay = randomDelay(7, 12)
-        Handler(Looper.getMainLooper()).postDelayed({
-            executeTabsSequentially(tabs, 0)
-        }, initialDelay)
+        delay(initialDelay)
+
+        // ⭐ 실패한 탭 추적 리스트
+        val failedTabs = mutableListOf<String>()
+
+        executeTabsSequentially(tabs, 0, failedTabs)
     }
 
-    private fun executeTabsSequentially(tabs: List<String>, index: Int) {
-        checkPause()
-
+    /**
+     * ⭐ 수정: failedTabs 파라미터 추가
+     */
+    private suspend fun executeTabsSequentially(
+        tabs: List<String>,
+        index: Int,
+        failedTabs: MutableList<String>
+    ) {
         if (index >= tabs.size) {
+            // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+            // ⭐ 모든 탭 완료 후 실패한 탭 재시도
+            // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+            if (failedTabs.isNotEmpty()) {
+                Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+                Log.d(TAG, "⚠️ 실패한 탭 재시도: ${failedTabs.joinToString(", ")}")
+                Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(
+                        this,
+                        "⚠️ 실패한 탭 재시도 중... (${failedTabs.size}개)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+
+                // ✅ 실패한 탭만 재시도
+                retryFailedTabs(failedTabs, 0)
+                return
+            }
+
+            // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+            // ✅ 모든 탭 완료
+            // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
             Handler(Looper.getMainLooper()).post {
                 Toast.makeText(this, "✅✅✅ 모든 탭 완료! ✅✅✅", Toast.LENGTH_LONG).show()
             }
-            android.util.Log.d("NaverCache", "========================================")
-            android.util.Log.d("NaverCache", "✅ 플레이스 체류 완료! (100%)")
-            android.util.Log.d("NaverCache", "========================================")
 
             closeAllAppsAndFinish()
             return
         }
 
         val currentTab = tabs[index]
-        android.util.Log.d("NaverCache", "▶▶▶ [${index + 1}/${tabs.size}] $currentTab 탭 시작 ◀◀◀")
+
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "📑 탭 ${index + 1}/${tabs.size}: $currentTab")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
         when (currentTab) {
-            "소식" -> executeNewsTab {
-                val delay = randomDelay(3, 6)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    executeTabsSequentially(tabs, index + 1)
-                }, delay)
+            "소식" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeNewsTab()
+                if (!success) {
+                    Log.d(TAG, "⚠️ '소식' 탭 실패 → 재시도 목록 추가")
+                    failedTabs.add("소식")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                executeTabsSequentially(tabs, index + 1, failedTabs)
             }
-            "홈-정보" -> executeHomeAndInfoTab {
-                val delay = randomDelay(3, 6)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    executeTabsSequentially(tabs, index + 1)
-                }, delay)
+            "홈-정보" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeHomeAndInfoTab()
+                if (!success) {
+                    Log.d(TAG, "⚠️ '홈-정보' 탭 실패 → 재시도 목록 추가")
+                    failedTabs.add("홈-정보")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                executeTabsSequentially(tabs, index + 1, failedTabs)
             }
-            "사진" -> executePhotoTab {
-                val delay = randomDelay(3, 6)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    executeTabsSequentially(tabs, index + 1)
-                }, delay)
+            "사진" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executePhotoTab()
+                if (!success) {
+                    Log.d(TAG, "⚠️ '사진' 탭 실패 → 재시도 목록 추가")
+                    failedTabs.add("사진")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                executeTabsSequentially(tabs, index + 1, failedTabs)
             }
-            "주변" -> executeAroundTab {
-                val delay = randomDelay(3, 6)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    executeTabsSequentially(tabs, index + 1)
-                }, delay)
+            "주변" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeAroundTab()
+                if (!success) {
+                    Log.d(TAG, "⚠️ '주변' 탭 실패 → 재시도 목록 추가")
+                    failedTabs.add("주변")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                executeTabsSequentially(tabs, index + 1, failedTabs)
             }
-            "지도" -> executeMapTab {
-                val delay = randomDelay(3, 6)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    executeTabsSequentially(tabs, index + 1)
-                }, delay)
+            "지도" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeMapTab()
+                if (!success) {
+                    Log.d(TAG, "⚠️ '지도' 탭 실패 → 재시도 목록 추가")
+                    failedTabs.add("지도")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                executeTabsSequentially(tabs, index + 1, failedTabs)
             }
-            "리뷰" -> executeReviewTab {
-                val delay = randomDelay(3, 6)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    executeTabsSequentially(tabs, index + 1)
-                }, delay)
+            "리뷰" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeReviewTab()
+                if (!success) {
+                    Log.d(TAG, "⚠️ '리뷰' 탭 실패 → 재시도 목록 추가")
+                    failedTabs.add("리뷰")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                executeTabsSequentially(tabs, index + 1, failedTabs)
             }
         }
     }
 
-    // ========== 소식 탭 ==========
-    private fun executeNewsTab(onComplete: () -> Unit) {
-        checkPause()
-        android.util.Log.d("NaverCache", "📰 소식 탭 실행")
+    /**
+     * ⭐ 신규 함수: 실패한 탭 재시도 (1번만)
+     */
+    private suspend fun retryFailedTabs(failedTabs: List<String>, index: Int) {
+        if (index >= failedTabs.size) {
+            Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            Log.d(TAG, "✅ 실패한 탭 재시도 완료!")
+            Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            var found = false
-            for (attempt in 1..3) {
-                if (findAndClickByTextExact("소식")) {
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "✓ 소식 탭 클릭", Toast.LENGTH_SHORT).show()
-                    }
-                    found = true
-                    break
-                }
-                Thread.sleep(1000)
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "✅✅✅ 모든 탭 완료! ✅✅✅", Toast.LENGTH_LONG).show()
             }
 
-            if (found) {
-                waitForPageLoadAndExecute("더보기", {
-                    clickRandomMoreButtons(onComplete)
-                }, initialWaitSeconds = 2, maxWaitSeconds = 10)
-            } else {
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 소식 탭 못 찾음", Toast.LENGTH_SHORT).show()
+            closeAllAppsAndFinish()
+            return
+        }
+
+        val currentTab = failedTabs[index]
+
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "🔄 재시도 ${index + 1}/${failedTabs.size}: $currentTab")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "🔄 $currentTab 재시도 중...", Toast.LENGTH_SHORT).show()
+        }
+
+        when (currentTab) {
+            "소식" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeNewsTab()
+                if (success) {
+                    Log.d(TAG, "✅ '소식' 재시도 성공!")
+                } else {
+                    Log.d(TAG, "❌ '소식' 재시도 실패 (건너뛰기)")
                 }
-                onComplete()
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                retryFailedTabs(failedTabs, index + 1)
             }
-        }, randomDelayMs(900, 1100))
+            "홈-정보" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeHomeAndInfoTab()
+                if (success) {
+                    Log.d(TAG, "✅ '홈-정보' 재시도 성공!")
+                } else {
+                    Log.d(TAG, "❌ '홈-정보' 재시도 실패 (건너뛰기)")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                retryFailedTabs(failedTabs, index + 1)
+            }
+            "사진" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executePhotoTab()
+                if (success) {
+                    Log.d(TAG, "✅ '사진' 재시도 성공!")
+                } else {
+                    Log.d(TAG, "❌ '사진' 재시도 실패 (건너뛰기)")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                retryFailedTabs(failedTabs, index + 1)
+            }
+            "주변" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeAroundTab()
+                if (success) {
+                    Log.d(TAG, "✅ '주변' 재시도 성공!")
+                } else {
+                    Log.d(TAG, "❌ '주변' 재시도 실패 (건너뛰기)")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                retryFailedTabs(failedTabs, index + 1)
+            }
+            "지도" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeMapTab()
+                if (success) {
+                    Log.d(TAG, "✅ '지도' 재시도 성공!")
+                } else {
+                    Log.d(TAG, "❌ '지도' 재시도 실패 (건너뛰기)")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                retryFailedTabs(failedTabs, index + 1)
+            }
+            "리뷰" -> {
+                delay(randomDelayMs(900, 1100))
+                val success = executeReviewTab()
+                if (success) {
+                    Log.d(TAG, "✅ '리뷰' 재시도 성공!")
+                } else {
+                    Log.d(TAG, "❌ '리뷰' 재시도 실패 (건너뛰기)")
+                }
+                val delayTime = randomDelay(3, 6)
+                delay(delayTime)
+                retryFailedTabs(failedTabs, index + 1)
+            }
+        }
     }
 
-    private fun clickRandomMoreButtons(onComplete: () -> Unit) {
+    /**
+     * ⭐ 수정: Boolean 반환 추가
+     */
+    private suspend fun executeNewsTab(): Boolean {
+        delay(randomDelayMs(900, 1100))
+
+        var found = false
+        for (attempt in 1..3) {
+            if (findAndClickByTextExact("소식")) {
+                Log.d(TAG, "✅ 소식 탭 클릭")
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✓ 소식 탭 클릭", Toast.LENGTH_SHORT).show()
+                }
+                found = true
+                break
+            }
+            delay(1000)
+        }
+
+        if (!found) {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "⚠️ 소식 탭 못 찾음", Toast.LENGTH_SHORT).show()
+            }
+            return false  // ⭐ 실패 반환
+        }
+
+        delay(randomDelayMs(2000, 3000))
+        clickRandomMoreButtons()
+        return true  // ⭐ 성공 반환
+    }
+
+    private suspend fun clickRandomMoreButtons() {
         val count = Random.nextInt(2, 4)
         Handler(Looper.getMainLooper()).post {
             Toast.makeText(this, "더보기 ${count}개 클릭 예정", Toast.LENGTH_SHORT).show()
         }
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            clickMoreButtonsRecursively(count, 0, onComplete)
-        }, randomDelayMs(900, 1100))
+        delay(randomDelayMs(900, 1100))
+
+        clickMoreButtonsRecursively(count, 0)
     }
 
-    private fun clickMoreButtonsRecursively(total: Int, current: Int, onComplete: () -> Unit) {
-        checkPause()
-
-        if (current >= total) {
-            onComplete()
-            return
-        }
+    private suspend fun clickMoreButtonsRecursively(total: Int, current: Int) {
+        if (current >= total) return
 
         if (findAndClickByText("더보기")) {
             Handler(Looper.getMainLooper()).post {
                 Toast.makeText(this, "더보기 ${current + 1}/$total", Toast.LENGTH_SHORT).show()
             }
 
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickMoreButtonsRecursively(total, current + 1, onComplete)
-            }, randomDelayMs(1800, 2200))
-        } else {
-            onComplete()
+            delay(randomDelayMs(1800, 2200))
+
+            clickMoreButtonsRecursively(total, current + 1)
         }
     }
 
-    // ========== 홈 + 정보 탭 ==========
-    private fun executeHomeAndInfoTab(onComplete: () -> Unit) {
-        checkPause()
-        android.util.Log.d("NaverCache", "🏠 홈 탭 실행")
+    /**
+     * ⭐ 수정: Boolean 반환 추가
+     */
+    private suspend fun executeHomeAndInfoTab(): Boolean {
+        delay(randomDelayMs(900, 1100))
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            if (findAndClickByTextExact("홈")) {
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "✓ 홈 탭 클릭", Toast.LENGTH_SHORT).show()
-                }
-
-                Handler(Looper.getMainLooper()).postDelayed({
-                    val scrollCount = Random.nextInt(1, 4)
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "홈 스크롤 ${scrollCount}회", Toast.LENGTH_SHORT).show()
-                    }
-
-                    for (i in 1..scrollCount) {
-                        val randomX = Random.nextInt(screenWidth / 4, screenWidth * 3 / 4)
-                        val startY = (screenHeight * 2) / 3
-                        val endY = screenHeight / 3
-                        performSwipe(randomX, startY, randomX, endY, 400)
-                        Thread.sleep(Random.nextLong(450, 550))
-                    }
-
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        executeHomeActions(onComplete)
-                    }, randomDelayMs(900, 1100))
-                }, randomDelayMs(1800, 2200))
-
-            } else {
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 홈 탭 못 찾음", Toast.LENGTH_SHORT).show()
-                }
-                onComplete()
+        if (findAndClickByTextExact("홈")) {
+            Log.d(TAG, "✅ 홈 탭 클릭")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "✓ 홈 탭 클릭", Toast.LENGTH_SHORT).show()
             }
-        }, randomDelayMs(900, 1100))
+
+            delay(randomDelayMs(1800, 2200))
+
+            val scrollCount = Random.nextInt(1, 4)
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "홈 스크롤 ${scrollCount}회", Toast.LENGTH_SHORT).show()
+            }
+
+            for (i in 1..scrollCount) {
+                val randomX = Random.nextInt(screenWidth / 4, screenWidth * 3 / 4)
+                val startY = (screenHeight * 2) / 3
+                val endY = screenHeight / 3
+                performSwipe(randomX, startY, randomX, endY, 400)
+                delay(Random.nextLong(450, 550))
+            }
+
+            delay(randomDelayMs(900, 1100))
+
+            executeHomeActions()
+            return true  // ⭐ 성공 반환
+
+        } else {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "⚠️ 홈 탭 못 찾음", Toast.LENGTH_SHORT).show()
+            }
+            return false  // ⭐ 실패 반환
+        }
     }
 
-    private fun executeHomeActions(onComplete: () -> Unit) {
-        checkPause()
+    private suspend fun executeHomeActions() {
         var addressFound = false
         for (attempt in 1..3) {
             if (findAndClickByText("주소")) {
@@ -1096,277 +2492,264 @@ class AutoClickService : AccessibilityService() {
                 }
                 break
             }
-            Thread.sleep(1000)
+            delay(1000)
         }
 
         if (addressFound) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                var streetViewFound = false
-                for (attempt in 1..3) {
-                    if (findAndClickByText("거리뷰")) {
-                        streetViewFound = true
-                        Handler(Looper.getMainLooper()).post {
-                            Toast.makeText(this, "거리뷰 클릭", Toast.LENGTH_SHORT).show()
-                        }
-                        break
+            delay(randomDelayMs(1800, 2200))
+
+            var streetViewFound = false
+            for (attempt in 1..3) {
+                if (findAndClickByText("거리뷰")) {
+                    streetViewFound = true
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(this, "거리뷰 클릭", Toast.LENGTH_SHORT).show()
                     }
-                    Thread.sleep(1000)
+                    break
+                }
+                delay(1000)
+            }
+
+            if (streetViewFound) {
+                val delayTime = randomDelay(4, 6)
+                delay(delayTime)
+
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "거리뷰 뒤로가기", Toast.LENGTH_SHORT).show()
                 }
 
-                if (streetViewFound) {
-                    val delay = randomDelay(4, 6)
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        performGlobalAction(GLOBAL_ACTION_BACK)
-                        Handler(Looper.getMainLooper()).post {
-                            Toast.makeText(this, "거리뷰 뒤로가기", Toast.LENGTH_SHORT).show()
-                        }
+                delay(randomDelayMs(1800, 2200))
 
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            executeInfoTab(onComplete)
-                        }, randomDelayMs(1800, 2200))
+                executeInfoTab()
 
-                    }, delay)
-                } else {
-                    executeInfoTab(onComplete)
-                }
-            }, randomDelayMs(1800, 2200))
+            } else {
+                executeInfoTab()
+            }
         } else {
-            executeInfoTab(onComplete)
+            executeInfoTab()
         }
     }
 
-    private fun executeInfoTab(onComplete: () -> Unit) {
-        checkPause()
-        android.util.Log.d("NaverCache", "ℹ️ 정보 탭 실행")
+    private suspend fun executeInfoTab() {
+        delay(randomDelayMs(1800, 2200))
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            var infoFound = false
-            for (attempt in 1..3) {
-                if (findAndClickByTextExact("정보")) {
-                    infoFound = true
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "✓ 정보 탭 클릭", Toast.LENGTH_SHORT).show()
-                    }
-                    break
-                }
-                Thread.sleep(1000)
-            }
-
-            if (infoFound) {
-                waitForPageLoadAndExecute("펼쳐보기", {
-                    executeInfoActions(onComplete)
-                }, initialWaitSeconds = 2, maxWaitSeconds = 10)
-            } else {
+        var infoFound = false
+        for (attempt in 1..3) {
+            if (findAndClickByTextExact("정보")) {
+                infoFound = true
+                Log.d(TAG, "✅ 정보 탭 클릭")
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 정보 탭 못 찾음", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "✓ 정보 탭 클릭", Toast.LENGTH_SHORT).show()
                 }
-                onComplete()
+                break
             }
-        }, randomDelayMs(1800, 2200))
-    }
+            delay(1000)
+        }
 
-    private fun executeInfoActions(onComplete: () -> Unit) {
-        checkPause()
-        Handler(Looper.getMainLooper()).postDelayed({
-            var expandFound = false
-            for (attempt in 1..3) {
-                if (findAndClickByText("펼쳐보기")) {
-                    expandFound = true
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "펼쳐보기 클릭", Toast.LENGTH_SHORT).show()
-                    }
-                    break
-                }
-                Thread.sleep(1000)
-            }
-
-            val scrollCount = Random.nextInt(1, 4)
+        if (infoFound) {
+            delay(randomDelayMs(2000, 3000))
+            executeInfoActions()
+        } else {
             Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "정보 스크롤 ${scrollCount}회", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "⚠️ 정보 탭 못 찾음", Toast.LENGTH_SHORT).show()
             }
-
-            Handler(Looper.getMainLooper()).postDelayed({
-                performScrollsRecursively(scrollCount, 0, onComplete)
-            }, randomDelayMs(900, 1100))
-        }, randomDelayMs(900, 1100))
+        }
     }
 
-    // ========== 사진 탭 ==========
-    private fun executePhotoTab(onComplete: () -> Unit) {
-        checkPause()
-        android.util.Log.d("NaverCache", "📷 사진 탭 실행")
+    private suspend fun executeInfoActions() {
+        delay(randomDelayMs(900, 1100))
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            var found = false
-            for (attempt in 1..3) {
-                if (findAndClickByTextExact("사진")) {
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "✓ 사진 탭 클릭", Toast.LENGTH_SHORT).show()
-                    }
-                    found = true
-                    break
-                }
-                Thread.sleep(1000)
-            }
-
-            if (found) {
-                waitForPageLoadAndExecute("이미지", {
-                    executePhotoActions(onComplete)
-                }, initialWaitSeconds = 2, maxWaitSeconds = 10)
-            } else {
+        for (attempt in 1..3) {
+            if (findAndClickByText("펼쳐보기")) {
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 사진 탭 못 찾음", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "펼쳐보기 클릭", Toast.LENGTH_SHORT).show()
                 }
-                onComplete()
+                break
             }
-        }, randomDelayMs(900, 1100))
+            delay(1000)
+        }
+
+        val scrollCount = Random.nextInt(1, 4)
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "정보 스크롤 ${scrollCount}회", Toast.LENGTH_SHORT).show()
+        }
+
+        delay(randomDelayMs(900, 1100))
+
+        performScrollsRecursively(scrollCount, 0)
     }
 
-    private fun executePhotoActions(onComplete: () -> Unit) {
-        checkPause()
+    /**
+     * ⭐ 수정: Boolean 반환 추가
+     */
+    private suspend fun executePhotoTab(): Boolean {
+        delay(randomDelayMs(900, 1100))
+
+        var found = false
+        for (attempt in 1..3) {
+            if (findAndClickByTextExact("사진")) {
+                Log.d(TAG, "✅ 사진 탭 클릭")
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✓ 사진 탭 클릭", Toast.LENGTH_SHORT).show()
+                }
+                found = true
+                break
+            }
+            delay(1000)
+        }
+
+        if (!found) {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "⚠️ 사진 탭 못 찾음", Toast.LENGTH_SHORT).show()
+            }
+            return false  // ⭐ 실패 반환
+        }
+
+        delay(randomDelayMs(2000, 3000))
+        executePhotoActions()
+        return true  // ⭐ 성공 반환
+    }
+
+    private suspend fun executePhotoActions() {
         val scrollCount = Random.nextInt(2, 5)
         Handler(Looper.getMainLooper()).post {
             Toast.makeText(this, "사진 스크롤 ${scrollCount}회", Toast.LENGTH_SHORT).show()
         }
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            performScrollsRecursively(scrollCount, 0) {
-                val clickX = Random.nextInt(screenWidth / 10, screenWidth * 9 / 10)
-                val clickY = Random.nextInt(screenHeight * 2 / 5, screenHeight * 4 / 5)
+        delay(randomDelayMs(900, 1100))
 
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "이미지 클릭", Toast.LENGTH_SHORT).show()
-                }
-                performClick(clickX, clickY)
+        performScrollsRecursively(scrollCount, 0)
 
-                val loadDelay = randomDelay(3, 6)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    val swipeCount = Random.nextInt(3, 10)
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "이미지 스와이프 ${swipeCount}회", Toast.LENGTH_SHORT).show()
-                    }
+        val clickX = Random.nextInt(screenWidth / 10, screenWidth * 9 / 10)
+        val clickY = Random.nextInt(screenHeight * 2 / 5, screenHeight * 4 / 5)
 
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        performHorizontalSwipesRecursively(swipeCount, 0) {
-                            Handler(Looper.getMainLooper()).postDelayed({
-                                performGlobalAction(GLOBAL_ACTION_BACK)
-                                Handler(Looper.getMainLooper()).post {
-                                    Toast.makeText(this, "사진 뒤로가기", Toast.LENGTH_SHORT).show()
-                                }
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "이미지 클릭", Toast.LENGTH_SHORT).show()
+        }
+        performClick(clickX, clickY)
 
-                                Handler(Looper.getMainLooper()).postDelayed({
-                                    onComplete()
-                                }, randomDelayMs(1800, 2200))
-                            }, randomDelayMs(900, 1100))
-                        }
-                    }, randomDelayMs(900, 1100))
-                }, loadDelay)
-            }
-        }, randomDelayMs(900, 1100))
+        val loadDelay = randomDelay(3, 6)
+        delay(loadDelay)
+
+        val swipeCount = Random.nextInt(3, 10)
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "이미지 스와이프 ${swipeCount}회", Toast.LENGTH_SHORT).show()
+        }
+
+        delay(randomDelayMs(900, 1100))
+
+        performHorizontalSwipesRecursively(swipeCount, 0)
+
+        delay(randomDelayMs(900, 1100))
+
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "사진 뒤로가기", Toast.LENGTH_SHORT).show()
+        }
+
+        delay(randomDelayMs(1800, 2200))
     }
 
-    // ========== 주변 탭 ==========
-    private fun executeAroundTab(onComplete: () -> Unit) {
-        checkPause()
-        android.util.Log.d("NaverCache", "🗺️ 주변 탭 실행")
+    /**
+     * ⭐ 수정: Boolean 반환 추가
+     */
+    private suspend fun executeAroundTab(): Boolean {
+        delay(randomDelayMs(900, 1100))
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            var found = false
-            for (attempt in 1..3) {
-                if (findAndClickByTextExact("주변")) {
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "✓ 주변 탭 클릭", Toast.LENGTH_SHORT).show()
-                    }
-                    found = true
-                    break
-                }
-                Thread.sleep(1000)
-            }
-
-            if (found) {
-                Handler(Looper.getMainLooper()).postDelayed({
-                    val options = listOf("놀거리", "명소")
-                    val selected = options.random()
-
-                    var optionFound = false
-                    for (attempt in 1..3) {
-                        if (findAndClickByText(selected)) {
-                            Handler(Looper.getMainLooper()).post {
-                                Toast.makeText(this, "✓ $selected 클릭", Toast.LENGTH_SHORT).show()
-                            }
-                            optionFound = true
-                            break
-                        }
-                        Thread.sleep(1000)
-                    }
-
-                    val delay = randomDelay(2, 5)
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        onComplete()
-                    }, delay)
-
-                }, randomDelayMs(1400, 1600))
-
-            } else {
+        var found = false
+        for (attempt in 1..3) {
+            if (findAndClickByTextExact("주변")) {
+                Log.d(TAG, "✅ 주변 탭 클릭")
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 주변 탭 못 찾음", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "✓ 주변 탭 클릭", Toast.LENGTH_SHORT).show()
                 }
-                onComplete()
+                found = true
+                break
             }
-        }, randomDelayMs(900, 1100))
+            delay(1000)
+        }
+
+        if (!found) {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "⚠️ 주변 탭 못 찾음", Toast.LENGTH_SHORT).show()
+            }
+            return false  // ⭐ 실패 반환
+        }
+
+        delay(randomDelayMs(1400, 1600))
+
+        val options = listOf("놀거리", "명소")
+        val selected = options.random()
+
+        for (attempt in 1..3) {
+            if (findAndClickByText(selected)) {
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✓ $selected 클릭", Toast.LENGTH_SHORT).show()
+                }
+                break
+            }
+            delay(1000)
+        }
+
+        val delayTime = randomDelay(2, 5)
+        delay(delayTime)
+
+        return true  // ⭐ 성공 반환
     }
 
-    // ========== 지도 탭 ==========
-    private fun executeMapTab(onComplete: () -> Unit) {
-        checkPause()
-        android.util.Log.d("NaverCache", "🗺️ 지도 탭 실행")
+    /**
+     * ⭐ 수정: Boolean 반환 추가
+     */
+    private suspend fun executeMapTab(): Boolean {
+        delay(randomDelayMs(900, 1100))
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            var found = false
-            for (attempt in 1..3) {
-                if (findAndClickMapTabOnly()) {
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "✓ 지도 탭 클릭", Toast.LENGTH_SHORT).show()
-                    }
-                    found = true
-                    break
-                }
-                Thread.sleep(1000)
-            }
-
-            if (found) {
-                val delay1 = randomDelay(1, 3)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    findAndClickByText("정류장")
-                    val delay2 = randomDelay(1, 3)
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        findAndClickByText("주차장")
-                        val delay3 = randomDelay(1, 3)
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            if (findAndClickByText("업체 위치")) {
-                                Handler(Looper.getMainLooper()).postDelayed({
-                                    for (i in 1..3) {
-                                        if (findAndClickByText("복사")) break
-                                        Thread.sleep(500)
-                                    }
-                                    val delay4 = randomDelay(1, 3)
-                                    Handler(Looper.getMainLooper()).postDelayed({
-                                        onComplete()
-                                    }, delay4)
-                                }, randomDelayMs(2300, 2700))
-                            } else {
-                                onComplete()
-                            }
-                        }, delay3)
-                    }, delay2)
-                }, delay1)
-            } else {
+        var found = false
+        for (attempt in 1..3) {
+            if (findAndClickMapTabOnly()) {
+                Log.d(TAG, "✅ 지도 탭 클릭")
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 지도 탭 못 찾음", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "✓ 지도 탭 클릭", Toast.LENGTH_SHORT).show()
                 }
-                onComplete()
+                found = true
+                break
             }
-        }, randomDelayMs(900, 1100))
+            delay(1000)
+        }
+
+        if (!found) {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "⚠️ 지도 탭 못 찾음", Toast.LENGTH_SHORT).show()
+            }
+            return false  // ⭐ 실패 반환
+        }
+
+        val delay1 = randomDelay(1, 3)
+        delay(delay1)
+
+        findAndClickByText("정류장")
+
+        val delay2 = randomDelay(1, 3)
+        delay(delay2)
+
+        findAndClickByText("주차장")
+
+        val delay3 = randomDelay(1, 3)
+        delay(delay3)
+
+        if (findAndClickByText("업체 위치")) {
+            delay(randomDelayMs(2300, 2700))
+
+            for (i in 1..3) {
+                if (findAndClickByText("복사")) break
+                delay(500)
+            }
+
+            val delay4 = randomDelay(1, 3)
+            delay(delay4)
+        }
+
+        return true  // ⭐ 성공 반환
     }
 
     private fun findAndClickMapTabOnly(): Boolean {
@@ -1394,41 +2777,56 @@ class AutoClickService : AccessibilityService() {
         }
         for (i in 0 until node.childCount) {
             val childNode = node.getChild(i)
-            if (childNode != null) findAllMapNodes(childNode, result)
+            if (childNode != null) {
+                findAllMapNodes(childNode, result)
+                childNode.recycle()
+            }
         }
     }
 
-    // ========== 리뷰 탭 ========== ⭐ Step N 적용!
-    private fun executeReviewTab(onComplete: () -> Unit) {
-        checkPause()
-        android.util.Log.d("NaverCache", "⭐ 리뷰 탭 실행")
+    /**
+     * ⭐ 수정: Boolean 반환 추가
+     */
+    private suspend fun executeReviewTab(): Boolean {
+        delay(randomDelayMs(900, 1100))
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            var found = false
-            for (attempt in 1..3) {
-                if (findAndClickReviewTabOnly()) {
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "✓ 리뷰 탭 클릭", Toast.LENGTH_SHORT).show()
-                    }
-                    found = true
-                    break
-                }
-                Thread.sleep(1000)
-            }
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "📝 리뷰 탭 실행 시작")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
-            if (found) {
-                Handler(Looper.getMainLooper()).postDelayed({
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        executeReviewActions(onComplete)
-                    }, randomDelayMs(2800, 3200))
-                }, randomDelayMs(1800, 2200))
-            } else {
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 리뷰 탭 못 찾음", Toast.LENGTH_SHORT).show()
-                }
-                onComplete()
+        var found = false
+        for (attempt in 1..3) {
+            Log.d(TAG, "🔍 '리뷰' 탭 검색 시도 ${attempt}/3")
+
+            if (findAndClickReviewTabOnly()) {
+                Log.d(TAG, "✅ 리뷰 탭 클릭 성공!")
+                found = true
+                break
             }
-        }, randomDelayMs(900, 1100))
+            delay(1000)
+        }
+
+        if (!found) {
+            Log.d(TAG, "❌ 리뷰 탭 못 찾음, 건너뛰기")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "⚠️ 리뷰 탭 못 찾음", Toast.LENGTH_SHORT).show()
+            }
+            return false  // ⭐ 실패 반환
+        }
+
+        delay(randomDelayMs(1800, 2200))
+
+        // ✅ 리뷰 스크롤 + 펼쳐서 더보기 (4~6회 반복)
+        val repeatCount = Random.nextInt(4, 7)
+
+        Log.d(TAG, "📊 리뷰 반복 횟수: ${repeatCount}회")
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "📝 리뷰 스크롤+펼쳐서더보기 ${repeatCount}회", Toast.LENGTH_SHORT).show()
+        }
+
+        performReviewScrollAndMore(repeatCount, 0)
+        return true  // ⭐ 성공 반환
     }
 
     private fun findAndClickReviewTabOnly(): Boolean {
@@ -1456,247 +2854,83 @@ class AutoClickService : AccessibilityService() {
         }
         for (i in 0 until node.childCount) {
             val childNode = node.getChild(i)
-            if (childNode != null) findAllReviewNodes(childNode, result)
+            if (childNode != null) {
+                findAllReviewNodes(childNode, result)
+                childNode.recycle()
+            }
         }
     }
 
-    private fun executeReviewActions(onComplete: () -> Unit) {
-        checkPause()
+    private suspend fun executeReviewActions() {
         val repeatCount = Random.nextInt(4, 7)
         Handler(Looper.getMainLooper()).post {
             Toast.makeText(this, "리뷰 스크롤+펼쳐서더보기 ${repeatCount}회", Toast.LENGTH_SHORT).show()
         }
 
-        performReviewScrollAndMore(repeatCount, 0) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickReaction(onComplete)
-            }, randomDelayMs(900, 1100))
-        }
+        performReviewScrollAndMore(repeatCount, 0)
     }
 
-    private fun performReviewScrollAndMore(total: Int, current: Int, onComplete: () -> Unit) {
-        checkPause()
-
+    private suspend fun performReviewScrollAndMore(total: Int, current: Int) {
         if (current >= total) {
-            onComplete()
+            Log.d(TAG, "✅ 리뷰 탭 완료 (${total}회 완료)")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "✅ 리뷰 탭 완료", Toast.LENGTH_SHORT).show()
+            }
             return
         }
 
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "📝 리뷰 작업 ${current + 1}/${total}")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        // ✅ 스크롤 2~6회
         val scrollCount = Random.nextInt(2, 7)
-        performScrollsRecursively(scrollCount, 0) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                findAndClickByText("펼쳐서 더보기") || findAndClickByText("펼쳐서더보기")
-                val delay = randomDelay(2, 5)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    performReviewScrollAndMore(total, current + 1, onComplete)
-                }, delay)
-            }, randomDelayMs(2300, 2700))
+        Log.d(TAG, "📜 스크롤 횟수: ${scrollCount}회")
+
+        for (i in 1..scrollCount) {
+            val centerX = screenWidth / 2
+            val startY = (screenHeight * 2) / 3
+            val endY = screenHeight / 3
+            performSwipe(centerX, startY, centerX, endY, 400)
+            delay(randomDelayMs(1400, 1600))
         }
-    }
 
-    // ⭐ Step N: 반응 남기기 (완전 변경)
-    private fun clickReaction(onComplete: () -> Unit) {
-        checkPause()
+        delay(randomDelayMs(2300, 2700))
 
-        android.util.Log.d("AutoClick", "━━━━━━━━━━━━━━━━━━━━━━")
-        android.util.Log.d("AutoClick", "💚 반응 남기기 검색 시작")
+        // ✅ "펼쳐서 더보기" 클릭
+        Log.d(TAG, "🔍 '펼쳐서 더보기' 검색 중...")
 
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val allReactionNodes = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
-            findAllReactionNodes(rootNode, allReactionNodes)
+        val found1 = findAndClickByText("펼쳐서 더보기")
+        val found2 = if (!found1) findAndClickByText("펼쳐서더보기") else false
 
-            android.util.Log.d("AutoClick", "전체 '반응 남기기' 개수: ${allReactionNodes.size}")
-
-            if (allReactionNodes.isEmpty()) {
-                android.util.Log.d("AutoClick", "⚠️ 반응 남기기 없음")
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 반응 남기기 없음", Toast.LENGTH_SHORT).show()
-                }
-                rootNode.recycle()
-                onComplete()
-                return
-            }
-
-            val unreactedNodes = allReactionNodes.filter { (node, rect) ->
-                val hasReacted = hasAlreadyReacted(rootNode, rect)
-                if (hasReacted) {
-                    android.util.Log.d("AutoClick", "  [제외] Y=${rect.top} (이미 반응함)")
-                } else {
-                    android.util.Log.d("AutoClick", "  [유효] Y=${rect.top} (반응 안함)")
-                }
-                !hasReacted
-            }
-
-            android.util.Log.d("AutoClick", "유효한 '반응 남기기' 개수: ${unreactedNodes.size}")
-
-            if (unreactedNodes.isEmpty()) {
-                android.util.Log.d("AutoClick", "⚠️ 모두 반응함")
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 이미 모든 리뷰에 반응함", Toast.LENGTH_SHORT).show()
-                }
-                rootNode.recycle()
-                onComplete()
-                return
-            }
-
-            val sortedNodes = unreactedNodes.sortedBy { (_, rect) -> rect.top }
-            val (selectedNode, selectedRect) = sortedNodes.first()
-
-            android.util.Log.d("AutoClick", "✅ 선택: Y=${selectedRect.top}")
-            android.util.Log.d("AutoClick", "━━━━━━━━━━━━━━━━━━━━━━")
-
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "✅ 반응 남기기 발견!", Toast.LENGTH_SHORT).show()
-            }
-
-            clickNode(selectedNode)
-            rootNode.recycle()
-
-            Handler(Looper.getMainLooper()).postDelayed({
-                clickEmoticonByNode(onComplete)
-            }, randomDelayMs(1800, 2200))
+        if (found1 || found2) {
+            Log.d(TAG, "✅ '펼쳐서 더보기' 클릭 성공!")
         } else {
-            onComplete()
+            Log.d(TAG, "⚠️ '펼쳐서 더보기' 못 찾음 (건너뛰기)")
         }
+
+        val delayTime = randomDelay(2, 5)
+        Log.d(TAG, "⏳ 대기 시간: ${delayTime / 1000}초")
+        delay(delayTime)
+
+        // ✅ 다음 반복
+        performReviewScrollAndMore(total, current + 1)
     }
 
-    private fun findAllReactionNodes(
-        node: AccessibilityNodeInfo,
-        result: MutableList<Pair<AccessibilityNodeInfo, Rect>>
-    ) {
-        val nodeText = node.text?.toString()?.trim() ?: ""
-
-        if (nodeText == "반응 남기기") {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-
-            val clickableNode = if (node.isClickable) {
-                node
-            } else {
-                findClickableParent(node)
-            }
-
-            if (clickableNode != null) {
-                result.add(Pair(clickableNode, rect))
-            }
-        }
-
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i)
-            if (child != null) {
-                findAllReactionNodes(child, result)
-            }
-        }
-    }
-
-    private fun hasAlreadyReacted(rootNode: AccessibilityNodeInfo, reactionRect: Rect): Boolean {
-        val searchMargin = 500
-        val verticalMargin = 200
-
-        return findNimOiNearby(
-            rootNode,
-            reactionRect.left - searchMargin,
-            reactionRect.top - verticalMargin,
-            reactionRect.right + searchMargin,
-            reactionRect.bottom + verticalMargin
-        )
-    }
-
-    private fun findNimOiNearby(
-        node: AccessibilityNodeInfo,
-        leftBound: Int,
-        topBound: Int,
-        rightBound: Int,
-        bottomBound: Int
-    ): Boolean {
-        val nodeText = node.text?.toString() ?: ""
-
-        if (nodeText.contains("님 외")) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-
-            if (rect.left >= leftBound && rect.top >= topBound &&
-                rect.right <= rightBound && rect.bottom <= bottomBound) {
-
-                android.util.Log.d("AutoClick", "  '님 외' 발견: 위치=(${rect.left}, ${rect.top})")
-                return true
-            }
-        }
-
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i)
-            if (child != null) {
-                if (findNimOiNearby(child, leftBound, topBound, rightBound, bottomBound)) {
-                    return true
-                }
-            }
-        }
-
-        return false
-    }
-
-    private fun clickEmoticonByNode(onComplete: () -> Unit) {
-        checkPause()
-
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            val emoticonNames = listOf("도움돼요", "싶어요", "멋져요", "재밌어요")
-            val selectedName = emoticonNames.random()
-
-            android.util.Log.d("AutoClick", "━━━━━━━━━━━━━━━━━━━━━━")
-            android.util.Log.d("AutoClick", "💚 이모티콘 검색: $selectedName")
-
-            val emoticonNode = findNodeByText(rootNode, selectedName)
-            if (emoticonNode != null) {
-                android.util.Log.d("AutoClick", "✅ $selectedName 버튼 발견!")
-                android.util.Log.d("AutoClick", "━━━━━━━━━━━━━━━━━━━━━━")
-
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "💚 $selectedName 클릭!", Toast.LENGTH_SHORT).show()
-                }
-
-                clickNode(emoticonNode)
-
-                Handler(Looper.getMainLooper()).postDelayed({
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this, "✅ $selectedName 반응 완료!", Toast.LENGTH_SHORT).show()
-                    }
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        onComplete()
-                    }, randomDelayMs(900, 1100))
-                }, randomDelayMs(2800, 3200))
-            } else {
-                android.util.Log.d("AutoClick", "⚠️ 이모티콘 버튼 못 찾음")
-                android.util.Log.d("AutoClick", "━━━━━━━━━━━━━━━━━━━━━━")
-
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this, "⚠️ 이모티콘 못 찾음", Toast.LENGTH_SHORT).show()
-                }
-                onComplete()
-            }
-            rootNode.recycle()
-        } else {
-            onComplete()
-        }
-    }
-
-// ========== 유틸리티 함수 ==========
+    // ========== 유틸리티 함수 ==========
 
     private fun randomDelay(minSeconds: Int, maxSeconds: Int): Long {
         return Random.nextLong(minSeconds * 1000L, (maxSeconds + 1) * 1000L)
     }
 
-    private fun randomDelayMs(minMs: Int, maxMs: Int): Long {
-        return Random.nextLong(minMs.toLong(), maxMs.toLong() + 1)
+    private fun randomDelayMs(minMs: Long, maxMs: Long): Long {
+        return Random.nextLong(minMs, maxMs + 1)
     }
 
     private fun performClick(x: Int, y: Int) {
-        // ±10px 랜덤 오차 추가
         val randomX = (x + Random.nextInt(-10, 11)).coerceIn(0, screenWidth)
         val randomY = (y + Random.nextInt(-10, 11)).coerceIn(0, screenHeight)
 
-        // 클릭 지속 시간 랜덤화 (80~120ms)
         val duration = Random.nextLong(80, 121)
 
         val path = Path()
@@ -1705,18 +2939,14 @@ class AutoClickService : AccessibilityService() {
             .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
             .build()
         dispatchGesture(gestureDescription, null, null)
-
-        android.util.Log.d("AutoClick", "클릭: ($x, $y) → 실제: ($randomX, $randomY)")
     }
 
     private fun performSwipe(startX: Int, startY: Int, endX: Int, endY: Int, duration: Long = 300) {
-        // 시작/끝점 ±10px 랜덤화
         val randomStartX = (startX + Random.nextInt(-10, 11)).coerceIn(0, screenWidth)
         val randomStartY = (startY + Random.nextInt(-10, 11)).coerceIn(0, screenHeight)
         val randomEndX = (endX + Random.nextInt(-10, 11)).coerceIn(0, screenWidth)
         val randomEndY = (endY + Random.nextInt(-10, 11)).coerceIn(0, screenHeight)
 
-        // 지속시간 랜덤화 (±50ms)
         val randomDuration = (duration + Random.nextLong(-50, 51)).coerceAtLeast(100)
 
         val path = Path()
@@ -1728,195 +2958,171 @@ class AutoClickService : AccessibilityService() {
         dispatchGesture(gestureDescription, null, null)
     }
 
-    private fun performScrollsRecursively(total: Int, current: Int, onComplete: () -> Unit) {
-        checkPause()
-        if (current >= total) {
-            onComplete()
-            return
-        }
+    private suspend fun performScrollsRecursively(total: Int, current: Int) {
+        if (current >= total) return
+
         val centerX = screenWidth / 2
         val startY = (screenHeight * 2) / 3
         val endY = screenHeight / 3
         performSwipe(centerX, startY, centerX, endY, 400)
-        Handler(Looper.getMainLooper()).postDelayed({
-            performScrollsRecursively(total, current + 1, onComplete)
-        }, randomDelayMs(1400, 1600))
+        delay(randomDelayMs(1400, 1600))
+        performScrollsRecursively(total, current + 1)
     }
 
-    private fun performHorizontalSwipesRecursively(total: Int, current: Int, onComplete: () -> Unit) {
-        checkPause()
-        if (current >= total) {
-            onComplete()
-            return
-        }
+    private suspend fun performHorizontalSwipesRecursively(total: Int, current: Int) {
+        if (current >= total) return
+
         val startX = screenWidth * 4 / 5
         val endX = screenWidth / 5
         val centerY = screenHeight / 2
         performSwipe(startX, centerY, endX, centerY, 400)
-        Handler(Looper.getMainLooper()).postDelayed({
-            performHorizontalSwipesRecursively(total, current + 1, onComplete)
-        }, randomDelayMs(1400, 1600))
+        delay(randomDelayMs(1400, 1600))
+        performHorizontalSwipesRecursively(total, current + 1)
     }
 
-    private fun waitForPageLoadAndExecute(
-        checkElement: String,
-        onLoaded: () -> Unit,
-        initialWaitSeconds: Int = 5,
-        maxWaitSeconds: Int = 15,
-        checkIntervalMs: Long = 500
-    ) {
-        Handler(Looper.getMainLooper()).postDelayed({
-            var attempts = 0
-            val maxAttempts = (maxWaitSeconds * 1000) / checkIntervalMs.toInt()
+    private fun clickNode(node: AccessibilityNodeInfo) {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val width = rect.width()
+        val height = rect.height()
 
-            fun checkAndExecute() {
-                attempts++
-                val rootNode = rootInActiveWindow
-                if (rootNode != null) {
-                    val found = findNodeByTextOnly(rootNode, checkElement) != null ||
-                            findNodeByText(rootNode, checkElement) != null
-                    rootNode.recycle()
+        val isLargeButton = width >= 150 && height >= 150
 
-                    if (found) {
-                        val delay = Random.nextLong(500, 1500)
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            onLoaded()
-                        }, delay)
-                        return
-                    }
-                }
-
-                if (attempts < maxAttempts) {
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        checkAndExecute()
-                    }, checkIntervalMs)
-                } else {
-                    onLoaded()
-                }
+        if (node.isClickable) {
+            if (isLargeButton) {
+                performClickInBounds(rect)
+            } else {
+                node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             }
-            checkAndExecute()
-        }, initialWaitSeconds * 1000L)
-    }
+        } else {
+            val clickableParent = findClickableParent(node)
+            if (clickableParent != null && clickableParent.isClickable) {
+                val parentRect = Rect()
+                clickableParent.getBoundsInScreen(parentRect)
+                val parentWidth = parentRect.width()
+                val parentHeight = parentRect.height()
 
-    private fun findEditText(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val className = node.className?.toString()
-        if (className == "android.widget.EditText") return node
-        for (i in 0 until node.childCount) {
-            val childNode = node.getChild(i)
-            if (childNode != null) {
-                val result = findEditText(childNode)
-                if (result != null) return result
+                if (parentWidth >= 150 && parentHeight >= 150) {
+                    performClickInBounds(parentRect)
+                } else {
+                    clickableParent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
+                clickableParent.recycle()
+            } else {
+                performClick(rect.centerX(), rect.centerY())
             }
         }
-        return null
     }
 
-    private fun findNodeByTextOnly(node: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
-        val nodeText = node.text?.toString()?.lowercase() ?: ""
-        val nodeDesc = node.contentDescription?.toString()?.lowercase() ?: ""
+    private fun performClickInBounds(rect: Rect) {
+        val width = rect.width()
+        val height = rect.height()
 
-        if (nodeText.contains(text.lowercase()) || nodeDesc.contains(text.lowercase())) {
+        val marginX = (width * 0.1).toInt()
+        val marginY = (height * 0.1).toInt()
+
+        val safeLeft = rect.left + marginX
+        val safeRight = rect.right - marginX
+        val safeTop = rect.top + marginY
+        val safeBottom = rect.bottom - marginY
+
+        if (safeRight <= safeLeft || safeBottom <= safeTop) {
+            Log.d(TAG, "⚠️ 영역 너무 작음 (${width}x${height}), 중심점 클릭")
+            performClick(rect.centerX(), rect.centerY())
+            return
+        }
+
+        val randomX = Random.nextInt(safeLeft, safeRight + 1)
+        val randomY = Random.nextInt(safeTop, safeBottom + 1)
+
+        Log.d(TAG, "🎯 범위 내 랜덤 클릭: ($randomX, $randomY) / 영역: ${width}x${height}")
+
+        performClick(randomX, randomY)
+    }
+
+    private fun findNodeByResourceIdRecursive(
+        node: AccessibilityNodeInfo,
+        resourceId: String,
+        depth: Int = 0
+    ): AccessibilityNodeInfo? {
+        if (depth > 30) return null
+
+        val currentResourceId = node.viewIdResourceName
+
+        if (currentResourceId == resourceId) {
+            Log.d(TAG, "🎯 노드 발견: $resourceId (depth: $depth)")
             return node
         }
 
         for (i in 0 until node.childCount) {
-            val childNode = node.getChild(i)
-            if (childNode != null) {
-                val result = findNodeByTextOnly(childNode, text)
-                if (result != null) return result
+            val child = node.getChild(i) ?: continue
+
+            val result = findNodeByResourceIdRecursive(child, resourceId, depth + 1)
+
+            if (result != null) {
+                if (result != child) {
+                    child.recycle()
+                }
+                return result
             }
+
+            child.recycle()
         }
+
         return null
     }
 
-    private fun findAndClickByText(text: String): Boolean {
-        val rootNode = rootInActiveWindow ?: return false
-        val targetNode = findNodeByText(rootNode, text)
-        if (targetNode != null) {
-            clickNode(targetNode)
-            rootNode.recycle()
-            return true
+    private fun findNodeByTextExact(
+        node: AccessibilityNodeInfo,
+        text: String
+    ): AccessibilityNodeInfo? {
+        val nodeText = node.text?.toString()?.trim() ?: ""
+
+        if (nodeText.equals(text, ignoreCase = true)) {
+            return if (node.isClickable) node else findClickableParent(node)
         }
-        rootNode.recycle()
-        return false
-    }
 
-    private fun findAndClickByTextExact(text: String): Boolean {
-        val rootNode = rootInActiveWindow ?: return false
-        val targetNode = findNodeByTextExact(rootNode, text)
-        if (targetNode != null) {
-            clickNode(targetNode)
-            rootNode.recycle()
-            return true
-        }
-        rootNode.recycle()
-        return false
-    }
-
-    private fun findAndClickByDescription(description: String): Boolean {
-        val rootNode = rootInActiveWindow ?: return false
-        val targetNode = findNodeByDescription(rootNode, description)
-        if (targetNode != null) {
-            clickNode(targetNode)
-            rootNode.recycle()
-            return true
-        }
-        rootNode.recycle()
-        return false
-    }
-
-    private fun findAndClickLeftTopImage(): Boolean {
-        val rootNode = rootInActiveWindow ?: return false
-        val images = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
-        findAllImages(rootNode, images)
-
-        for ((node, rect) in images) {
-            if (rect.left < 200 && rect.top < 300) {
-                clickNode(node)
-                rootNode.recycle()
-                return true
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i)
+            if (child != null) {
+                val result = findNodeByTextExact(child, text)
+                if (result != null) {
+                    if (result != child) {
+                        child.recycle()
+                    }
+                    return result
+                }
+                child.recycle()
             }
         }
-        rootNode.recycle()
-        return false
+
+        return null
     }
 
-    private fun findAllImages(node: AccessibilityNodeInfo, result: MutableList<Pair<AccessibilityNodeInfo, Rect>>) {
-        val className = node.className?.toString()
-        if ((className == "android.widget.ImageView" || className == "android.widget.ImageButton") &&
-            (node.isClickable || node.parent?.isClickable == true)) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            result.add(Pair(node, rect))
-        }
+    private fun findNodeByTextContains(
+        node: AccessibilityNodeInfo,
+        text: String
+    ): AccessibilityNodeInfo? {
+        val nodeText = node.text?.toString()?.trim() ?: ""
+
+        if (nodeText.contains(text, ignoreCase = true)) return node
+
         for (i in 0 until node.childCount) {
-            val childNode = node.getChild(i)
-            if (childNode != null) findAllImages(childNode, result)
-        }
-    }
+            val child = node.getChild(i) ?: continue
 
-    private fun logAllText(stage: String) {
-        val rootNode = rootInActiveWindow
-        if (rootNode != null) {
-            android.util.Log.d("NaverCache", "========== $stage ==========")
-            getAllText(rootNode)
-            rootNode.recycle()
-        }
-    }
+            val result = findNodeByTextContains(child, text)
 
-    private fun getAllText(node: AccessibilityNodeInfo) {
-        val text = node.text?.toString()
-        val desc = node.contentDescription?.toString()
-        if (!text.isNullOrEmpty()) {
-            android.util.Log.d("NaverCache", "텍스트: $text")
+            if (result != null) {
+                if (result != child) {
+                    child.recycle()
+                }
+                return result
+            }
+
+            child.recycle()
         }
-        if (!desc.isNullOrEmpty()) {
-            android.util.Log.d("NaverCache", "설명: $desc")
-        }
-        for (i in 0 until node.childCount) {
-            val childNode = node.getChild(i)
-            if (childNode != null) getAllText(childNode)
-        }
+
+        return null
     }
 
     private fun findNodeByText(node: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
@@ -1928,139 +3134,337 @@ class AutoClickService : AccessibilityService() {
             val childNode = node.getChild(i)
             if (childNode != null) {
                 val result = findNodeByText(childNode, text)
-                if (result != null) return result
+                if (result != null) {
+                    if (result != childNode) {
+                        childNode.recycle()
+                    }
+                    return result
+                }
+                childNode.recycle()
             }
         }
         return null
     }
 
-    private fun findNodeByTextExact(node: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
+    private fun findAllNodesByTextExact(
+        node: AccessibilityNodeInfo,
+        text: String,
+        result: MutableList<AccessibilityNodeInfo>
+    ) {
         val nodeText = node.text?.toString()?.trim() ?: ""
-        if (nodeText.equals(text, ignoreCase = true)) {
-            return if (node.isClickable) node else findClickableParent(node)
-        }
-        for (i in 0 until node.childCount) {
-            val childNode = node.getChild(i)
-            if (childNode != null) {
-                val result = findNodeByTextExact(childNode, text)
-                if (result != null) return result
-            }
-        }
-        return null
-    }
 
-    private fun findNodeByDescription(node: AccessibilityNodeInfo, description: String): AccessibilityNodeInfo? {
-        val nodeDesc = node.contentDescription?.toString()?.lowercase() ?: ""
-        if (nodeDesc.contains(description.lowercase())) {
-            return if (node.isClickable) node else findClickableParent(node)
+        if (nodeText == text) {
+            result.add(node)
         }
+
         for (i in 0 until node.childCount) {
-            val childNode = node.getChild(i)
-            if (childNode != null) {
-                val result = findNodeByDescription(childNode, description)
-                if (result != null) return result
+            val child = node.getChild(i)
+            if (child != null) {
+                findAllNodesByTextExact(child, text, result)
             }
         }
-        return null
     }
 
     private fun findClickableParent(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         var parent = node.parent
         while (parent != null) {
             if (parent.isClickable) return parent
+            val temp = parent
             parent = parent.parent
+            temp.recycle()
         }
-        return node
+        return null
     }
 
-    private fun clickNode(node: AccessibilityNodeInfo) {
-        if (node.isClickable) {
-            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        } else {
-            val clickableParent = findClickableParent(node)
-            if (clickableParent != null && clickableParent.isClickable) {
-                clickableParent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            } else {
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                performClick(rect.centerX(), rect.centerY())
-            }
+    private fun findEditText(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val className = node.className?.toString()
+
+        if (className != null) {
+            Log.d(TAG, "  🔍 노드 클래스: $className")
         }
-    }
 
-    // ========== 일시정지/재개 기능 ==========
-    fun pauseMacro() {
-        isPaused = true
-        android.util.Log.d("NaverCache", "⏸️ 매크로 일시정지")
-    }
-
-    fun resumeMacro() {
-        isPaused = false
-        synchronized(pauseLock) {
-            pauseLock.notifyAll()
+        if (className == "android.widget.EditText") {
+            Log.d(TAG, "  ✅✅✅ EditText 발견! ✅✅✅")
+            return node
         }
-        android.util.Log.d("NaverCache", "▶️ 매크로 재개")
-    }
 
-    private fun checkPause() {
-        while (isPaused) {
-            synchronized(pauseLock) {
-                try {
-                    pauseLock.wait()
-                } catch (e: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return
+        for (i in 0 until node.childCount) {
+            val childNode = node.getChild(i)
+            if (childNode != null) {
+                val result = findEditText(childNode)
+                if (result != null) {
+                    if (result != childNode) {
+                        childNode.recycle()
+                    }
+                    return result
                 }
+                childNode.recycle()
             }
         }
+
+        return null
     }
 
-    // ========== 매크로 종료 (NOTP 앱으로 복귀) ==========
-    fun closeAllAppsAndFinish() {
-        android.util.Log.d("NaverCache", "✅ 매크로 완료! 네이버 앱 종료")
+    private fun findAndClickByText(text: String): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
 
-        val closeX = (screenWidth * 0.083).toInt()
-        val closeY = (screenHeight * 0.907).toInt()
+        var targetNode: AccessibilityNodeInfo? = null
 
-        performClick(closeX, closeY)
+        try {
+            targetNode = findNodeByText(rootNode, text)
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            performGlobalAction(GLOBAL_ACTION_BACK)
+            if (targetNode != null) {
+                clickNode(targetNode)
+
+                if (targetNode != rootNode) {
+                    targetNode.recycle()
+                }
+
+                return true
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        return false
+    }
+
+    private fun findAndClickByTextExact(text: String): Boolean {
+        val rootNode = rootInActiveWindow ?: return false
+
+        var targetNode: AccessibilityNodeInfo? = null
+
+        try {
+            targetNode = findNodeByTextExact(rootNode, text)
+
+            if (targetNode != null) {
+                clickNode(targetNode)
+
+                if (targetNode != rootNode) {
+                    targetNode.recycle()
+                }
+
+                return true
+            }
+        } finally {
+            rootNode.recycle()
+        }
+
+        return false
+    }
+
+    // ========== 매크로 완료 ==========
+
+    private fun onMacroComplete() {
+        if (!isRunningPumasi) return
+
+        currentQueueIndex++
+
+        if (currentQueueIndex < macroQueue.size) {
+            FirebaseManager.updateMacroStatus(
+                pumasiRoomCode,
+                currentUserId,
+                "running",
+                currentQueueIndex + 1,
+                macroQueue.size,
+                macroQueue[currentQueueIndex].second
+            )
 
             Handler(Looper.getMainLooper()).postDelayed({
-                performGlobalAction(GLOBAL_ACTION_BACK)
+                processNextTarget()
+            }, randomDelayMs(2800, 3200))
 
-                Handler(Looper.getMainLooper()).postDelayed({
-                    returnToNOTPApp()
+        } else {
+            // ✅ 모든 타겟 완료
+            Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            Log.d(TAG, "🎉 품앗이 모든 타겟 완료!")
+            Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
-                    if (isRunningPumasi) {
-                        Handler(Looper.getMainLooper()).post {
-                            Toast.makeText(this, "✅ 완료! 다음 타겟 준비 중...", Toast.LENGTH_SHORT).show()
-                        }
+            FirebaseManager.updateMacroStatus(
+                pumasiRoomCode,
+                currentUserId,
+                "completed",
+                macroQueue.size,
+                macroQueue.size,
+                "완료"
+            )
 
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            onMacroComplete()
-                        }, randomDelayMs(2800, 3200))
-                    } else {
-                        Handler(Looper.getMainLooper()).post {
-                            Toast.makeText(this, "✅ 매크로 완료!", Toast.LENGTH_LONG).show()
-                        }
-                    }
-                }, randomDelayMs(900, 1100))
-            }, randomDelayMs(450, 550))
-        }, randomDelayMs(1400, 1600))
+            stopHeartbeat()
+            stopDisconnectCheck()
+
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "🎉 품앗이 모두 완료!", Toast.LENGTH_LONG).show()
+            }
+
+            // ✅ 방 삭제 추가!
+            if (pumasiRoomCode.isNotEmpty()) {
+                Log.d(TAG, "🗑️ 품앗이 완료 → 방 삭제")
+                deleteRoomSafely(pumasiRoomCode)
+            }
+
+            val intent = Intent("com.example.autoairplanemode.PUMASI_COMPLETE")
+            sendBroadcast(intent)
+
+            val macroCompleteIntent = Intent("com.example.autoairplanemode.MACRO_COMPLETE")
+            sendBroadcast(macroCompleteIntent)
+
+            isRunningPumasi = false
+            isRunning = false
+            macroQueue.clear()
+            currentQueueIndex = 0
+            pumasiRoomCode = ""  // ⭐ 추가!
+        }
     }
 
-    private fun returnToNOTPApp() {
-        try {
-            val intent = packageManager.getLaunchIntentForPackage("com.example.autoairplanemode")
-            if (intent != null) {
-                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                startActivity(intent)
-                android.util.Log.d("AutoClick", "✅ NOTP 앱으로 복귀")
-            }
-        } catch (e: Exception) {
-            android.util.Log.e("AutoClick", "❌ NOTP 앱 복귀 실패: ${e.message}")
+    private suspend fun closeAllAppsAndFinish() {
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.d(TAG, "🏁 매크로 종료 프로세스 시작")
+        Log.d(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "🏁 네이버 홈 복귀 중...", Toast.LENGTH_SHORT).show()
         }
+
+        // ✅ 품앗이 방 삭제 추가!
+        if (isRunningPumasi && pumasiRoomCode.isNotEmpty()) {
+            Log.d(TAG, "🗑️ 매크로 종료 → 방 삭제")
+            deleteRoomSafely(pumasiRoomCode)
+        }
+
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 네이버 앱에서만 뒤로가기 (최대 10번)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        var naverHomeReached = false
+
+        for (i in 1..10) {
+            Log.d(TAG, "🔙 뒤로가기 시도 ${i}/10")
+
+            // ⭐ 현재 앱이 네이버인지 확인
+            val rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                Log.d(TAG, "⚠️ rootNode null (${i}/10)")
+                break
+            }
+
+            val currentPackage = rootNode.packageName?.toString() ?: ""
+
+            if (currentPackage != "com.nhn.android.search") {
+                Log.d(TAG, "⚠️ 네이버 앱 벗어남! (현재: $currentPackage)")
+                rootNode.recycle()
+                break
+            }
+
+            // ⭐ 네이버 홈 화면 확인
+            val isNaverHome = findNodeByTextExact(rootNode, "홈") != null &&
+                    findNodeByTextExact(rootNode, "투데이") != null
+
+            rootNode.recycle()
+
+            if (isNaverHome) {
+                Log.d(TAG, "✅ 네이버 홈 화면 도달! (${i}번째 뒤로가기)")
+
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✅ 네이버 홈 도달!", Toast.LENGTH_SHORT).show()
+                }
+
+                naverHomeReached = true
+                break
+            }
+
+            // 뒤로가기 실행
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            delay(800)
+        }
+
+        if (!naverHomeReached) {
+            Log.d(TAG, "⚠️ 네이버 홈 화면 미도달")
+        }
+
+        delay(1000)
+
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // 홈 버튼 (백그라운드)
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        Log.d(TAG, "🏠 홈 버튼 실행")
+        performGlobalAction(GLOBAL_ACTION_HOME)
+
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this, "✅ 네이버 앱 백그라운드!", Toast.LENGTH_SHORT).show()
+        }
+
+        delay(1000)
+
+        Log.d(TAG, "✅ 네이버 앱 종료 프로세스 완료")
+
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        // NOTP 앱 실행
+        // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        Handler(Looper.getMainLooper()).postDelayed({
+            Log.d(TAG, "📱 NOTP 앱 실행")
+
+            val intent = packageManager.getLaunchIntentForPackage("com.example.autoairplanemode")
+            intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            startActivity(intent)
+
+            if (isRunningPumasi) {
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(this, "✅ 완료! 다음 타겟 준비 중...", Toast.LENGTH_SHORT).show()
+                }
+
+                Handler(Looper.getMainLooper()).postDelayed({
+                    onMacroComplete()
+                }, randomDelayMs(2800, 3200))
+
+            } else {
+                if (currentSoloRepeat < soloRepeatCount) {
+                    currentSoloRepeat++
+
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(
+                            this,
+                            "✅ ${currentSoloRepeat-1}회 완료!\n10분 후 ${currentSoloRepeat}회 시작",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        startPlaceTest()
+                    }, 600000)
+
+                } else {
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(this, "🎉 모두 완료!", Toast.LENGTH_LONG).show()
+                    }
+
+                    val intent = Intent("com.example.autoairplanemode.MACRO_COMPLETE")
+                    sendBroadcast(intent)
+                }
+            }
+        }, 1000)
+    }
+
+    override fun onDestroy() {
+        try {
+            Log.d(TAG, "🔴 서비스 종료")
+
+            // ✅ 품앗이 방 삭제 추가!
+            if (isRunningPumasi && pumasiRoomCode.isNotEmpty()) {
+                Log.d(TAG, "🗑️ 서비스 종료 → 방 삭제")
+                deleteRoomSafely(pumasiRoomCode)
+            }
+
+            macroJob?.cancel()
+            macroJob = null
+            serviceScope.cancel()
+
+            instance = null
+            stopHeartbeat()
+            stopDisconnectCheck()
+
+        } catch (e: Exception) {
+            Log.e(TAG, "❌ onDestroy 오류: ${e.message}")
+        }
+
+        super.onDestroy()
     }
 }

@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp"
+    android:background="#F5F5F5">
+
+    <!-- 타이틀 -->
+    <TextView
+        android:id="@+id/tvStatusTitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="🎉 1차 품앗이 완료!"
+        android:textSize="24sp"
+        android:textStyle="bold"
+        android:textColor="@android:color/holo_green_dark"
+        android:gravity="center"
+        android:padding="16dp" />
+
+    <!-- 카운트다운 영역 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="@drawable/bg_countdown"
+        android:padding="16dp"
+        android:layout_marginBottom="16dp"
+        android:elevation="4dp">
+
+        <TextView
+            android:id="@+id/tvCountdown"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="⏱️ 5초 후 2차 품앗이 자동 시작..."
+            android:textSize="18sp"
+            android:textStyle="bold"
+            android:textColor="@android:color/holo_blue_dark"
+            android:gravity="center"
+            android:paddingBottom="8dp" />
+
+        <ProgressBar
+            android:id="@+id/progressCountdown"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:max="5"
+            android:progress="5"
+            android:progressTint="@android:color/holo_blue_light"
+            android:progressBackgroundTint="@android:color/darker_gray" />
+
+    </LinearLayout>
+
+    <!-- 현황판 타이틀 -->
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="📊 품앗이 현황"
+        android:textSize="18sp"
+        android:textStyle="bold"
+        android:padding="8dp"
+        android:background="@android:color/white"
+        android:elevation="2dp" />
+
+    <!-- 현황판 리스트 -->
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/rvPumasiStatus"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="@android:color/white"
+        android:elevation="2dp" />
+
+    <!-- 중지 버튼 -->
+    <Button
+        android:id="@+id/btnStopAndReturn"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="⏹️ 중지하고 방으로 돌아가기"
+        android:textSize="16sp"
+        android:textStyle="bold"
+        android:backgroundTint="@android:color/holo_red_light"
+        android:textColor="@android:color/white"
+        android:padding="16dp"
+        android:layout_marginTop="16dp" />
+
+</LinearLayout>

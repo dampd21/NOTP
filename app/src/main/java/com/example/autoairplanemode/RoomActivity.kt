@@ -1,29 +1,40 @@
 package com.example.autoairplanemode
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.EditText
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.firebase.database.*
 
+/**
+ * 🔥 RoomActivity.kt v32.1 FINAL (일시정지 기능 제거)
+ * - 방장 위임 기능 (방장 나가면 자동 위임)
+ * - 업체명 수정 불가 (표시만)
+ * - FloatingPauseService 제거
+ */
 class RoomActivity : AppCompatActivity() {
 
     private lateinit var tvRoomCode: TextView
     private lateinit var tvParticipantCount: TextView
     private lateinit var rvParticipants: RecyclerView
     private lateinit var spinnerKeyword: Spinner
-    private lateinit var etBusinessName: EditText
+    private lateinit var tvBusinessName: TextView  // 🔥 EditText → TextView
     private lateinit var btnReady: Button
     private lateinit var btnStartAll: Button
     private lateinit var btnLeave: Button
@@ -43,13 +54,18 @@ class RoomActivity : AppCompatActivity() {
     private var participantsListener: ChildEventListener? = null
     private var startCommandListener: ValueEventListener? = null
     private var roomDeletionListener: ValueEventListener? = null
+    private var hostChangeListener: ValueEventListener? = null  // 🔥 추가
 
     private var maxParticipants: Int = 5
 
-    // 회원 정보
     private var myKeywords: List<String> = emptyList()
     private var selectedKeyword: String = ""
     private var myBusinessName: String = ""
+
+    private lateinit var onBackPressedCallback: OnBackPressedCallback
+    private var hasLeftRoom = false
+
+    private var isPumasiRunning = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,12 +93,87 @@ class RoomActivity : AppCompatActivity() {
         loadRoomInfo()
         loadUserInfo()
         setupListeners()
+        setupBackPressedHandler()
 
         listenToParticipants()
         listenToStartCommand()
         listenToRoomDeletion()
+        listenToHostChange()  // 🔥 추가
 
+        val pumasiCompleteFilter = IntentFilter("PUMASI_COMPLETE")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(pumasiCompleteReceiver, pumasiCompleteFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(pumasiCompleteReceiver, pumasiCompleteFilter)
+        }
+
+        android.util.Log.d("RoomActivity", "✅ 품앗이 완료 리시버 등록")
         android.util.Log.d("RoomActivity", "방 입장: $roomCode, 사용자: $nickname, 방장: $isHost")
+    }
+
+    private val pumasiCompleteReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            android.util.Log.d("RoomActivity", "========================================")
+            android.util.Log.d("RoomActivity", "🎉 품앗이 완료 브로드캐스트 수신!")
+            android.util.Log.d("RoomActivity", "========================================")
+
+            runOnUiThread {
+                Toast.makeText(
+                    this@RoomActivity,
+                    "🎉 품앗이 완료!\n잠시 후 자동으로 방에서 나갑니다...",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+
+            if (!hasLeftRoom) {
+                android.util.Log.d("RoomActivity", "🚪 자동 방 나가기 시작...")
+
+                Handler(Looper.getMainLooper()).postDelayed({
+                    FirebaseManager.leaveRoom(roomCode, userId) { success, remainingCount ->
+                        runOnUiThread {
+                            if (success) {
+                                hasLeftRoom = true
+
+                                if (remainingCount == 0) {
+                                    android.util.Log.d("RoomActivity", "✅ 빈 방 자동 삭제됨: $roomCode")
+                                    Toast.makeText(
+                                        this@RoomActivity,
+                                        "✅ 품앗이 완료! (빈 방 삭제됨)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    android.util.Log.d("RoomActivity", "✅ 남은 인원: $remainingCount 명")
+                                    Toast.makeText(
+                                        this@RoomActivity,
+                                        "✅ 방에서 나갔습니다",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+
+                                Handler(Looper.getMainLooper()).postDelayed({
+                                    finish()
+                                }, 1000)
+
+                            } else {
+                                android.util.Log.e("RoomActivity", "❌ 자동 방 나가기 실패")
+                                Toast.makeText(
+                                    this@RoomActivity,
+                                    "❌ 방 나가기 실패",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }, 2000)
+
+            } else {
+                android.util.Log.d("RoomActivity", "⚠️ 이미 방을 나감 (중복 방지)")
+
+                Handler(Looper.getMainLooper()).postDelayed({
+                    finish()
+                }, 1000)
+            }
+        }
     }
 
     private fun initViews() {
@@ -90,16 +181,15 @@ class RoomActivity : AppCompatActivity() {
         tvParticipantCount = findViewById(R.id.tvParticipantCount)
         rvParticipants = findViewById(R.id.rvParticipants)
         spinnerKeyword = findViewById(R.id.spinnerKeyword)
-        etBusinessName = findViewById(R.id.etBusinessName)
+        tvBusinessName = findViewById(R.id.tvBusinessName)  // 🔥 TextView
         btnReady = findViewById(R.id.btnReady)
         btnStartAll = findViewById(R.id.btnStartAll)
         btnLeave = findViewById(R.id.btnLeave)
 
-        tvRoomCode.text = roomCode
+        tvRoomCode.visibility = View.GONE
 
-        if (isHost) {
-            btnStartAll.visibility = Button.VISIBLE
-        }
+        // 🔥 초기 시작 버튼 표시 여부
+        updateStartButtonVisibility()
     }
 
     private fun setupRecyclerView() {
@@ -151,7 +241,6 @@ class RoomActivity : AppCompatActivity() {
             return
         }
 
-        // 키워드 Spinner 설정
         val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, myKeywords)
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         spinnerKeyword.adapter = adapter
@@ -169,32 +258,25 @@ class RoomActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        // 업체명 자동 기입
-        etBusinessName.setText(myBusinessName)
-
-        etBusinessName.setOnFocusChangeListener { _, hasFocus ->
-            if (!hasFocus) {
-                saveMyInfo()
-            }
-        }
+        // 🔥 업체명 표시만 (수정 불가)
+        tvBusinessName.text = myBusinessName
 
         saveMyInfo()
     }
 
     private fun saveMyInfo() {
         val keyword = selectedKeyword
-        val businessName = etBusinessName.text.toString().trim()
 
-        if (keyword.isEmpty() || businessName.isEmpty()) {
-            android.util.Log.d("RoomActivity", "정보 저장 스킵 (비어있음)")
+        if (keyword.isEmpty()) {
+            android.util.Log.d("RoomActivity", "정보 저장 스킵 (키워드 비어있음)")
             return
         }
 
-        android.util.Log.d("RoomActivity", "내 정보 자동 저장: $keyword / $businessName")
+        android.util.Log.d("RoomActivity", "내 정보 자동 저장: $keyword / $myBusinessName")
 
         val updates = mapOf(
             "keyword" to keyword,
-            "businessName" to businessName
+            "businessName" to myBusinessName  // 🔥 회원정보의 업체명 사용
         )
 
         participantsRef.child(userId).updateChildren(updates)
@@ -205,7 +287,7 @@ class RoomActivity : AppCompatActivity() {
                 if (index != -1) {
                     participantsList[index] = participantsList[index].copy(
                         keyword = keyword,
-                        businessName = businessName
+                        businessName = myBusinessName
                     )
                     runOnUiThread {
                         participantsAdapter.notifyItemChanged(index)
@@ -220,10 +302,9 @@ class RoomActivity : AppCompatActivity() {
     private fun setupListeners() {
         btnReady.setOnClickListener {
             val keyword = selectedKeyword
-            val businessName = etBusinessName.text.toString().trim()
 
-            if (keyword.isEmpty() || businessName.isEmpty()) {
-                Toast.makeText(this, "키워드와 업체명을 확인해주세요", Toast.LENGTH_SHORT).show()
+            if (keyword.isEmpty()) {
+                Toast.makeText(this, "키워드를 선택해주세요", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
 
@@ -256,15 +337,87 @@ class RoomActivity : AppCompatActivity() {
             }
 
             if (!allHaveInfo) {
-                Toast.makeText(this, "모든 참여자가 키워드/업체명을 입력해야 합니다", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "모든 참여자가 키워드를 선택해야 합니다", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+
+            isPumasiRunning = true
 
             startAllMacro()
         }
 
         btnLeave.setOnClickListener {
             showLeaveDialog()
+        }
+    }
+
+    private fun setupBackPressedHandler() {
+        onBackPressedCallback = object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (isPumasiRunning) {
+                    AlertDialog.Builder(this@RoomActivity)
+                        .setTitle("⚠️ 품앗이 실행 중")
+                        .setMessage("품앗이가 실행 중입니다.\n정말 나가시겠습니까?\n(매크로는 계속 진행됩니다)")
+                        .setPositiveButton("나가기") { _, _ ->
+                            showLeaveDialog()
+                        }
+                        .setNegativeButton("취소", null)
+                        .show()
+                } else {
+                    showLeaveDialog()
+                }
+            }
+        }
+
+        onBackPressedDispatcher.addCallback(this, onBackPressedCallback)
+
+        android.util.Log.d("RoomActivity", "✅ 뒤로가기 핸들러 등록 완료")
+    }
+
+    // 🔥 방장 변경 감지 리스너
+    private fun listenToHostChange() {
+        hostChangeListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val currentHostId = snapshot.getValue(String::class.java) ?: ""
+
+                android.util.Log.d("RoomActivity", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+                android.util.Log.d("RoomActivity", "🔄 방장 변경 감지")
+                android.util.Log.d("RoomActivity", "   - 현재 방장 ID: $currentHostId")
+                android.util.Log.d("RoomActivity", "   - 내 ID: $userId")
+                android.util.Log.d("RoomActivity", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+                // 내가 방장인지 확인
+                val wasHost = isHost
+                isHost = (currentHostId == userId)
+
+                if (!wasHost && isHost) {
+                    // 방장이 되었을 때
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@RoomActivity,
+                            "👑 당신이 새 방장이 되었습니다!",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+
+                updateStartButtonVisibility()
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                android.util.Log.e("RoomActivity", "❌ 방장 변경 리스너 오류: ${error.message}")
+            }
+        }
+
+        roomRef.child("hostId").addValueEventListener(hostChangeListener!!)
+    }
+
+    // 🔥 시작 버튼 표시/숨김
+    private fun updateStartButtonVisibility() {
+        runOnUiThread {
+            btnStartAll.visibility = if (isHost) View.VISIBLE else View.GONE
+
+            android.util.Log.d("RoomActivity", "🎮 시작 버튼 업데이트: ${if (isHost) "표시" else "숨김"}")
         }
     }
 
@@ -333,17 +486,20 @@ class RoomActivity : AppCompatActivity() {
                 val map = snapshot.value as? Map<*, *>
 
                 if (map != null) {
-                    val userId = map["userId"] as? String ?: ""
-                    val nickname = map["nickname"] as? String ?: ""
+                    val removedUserId = map["userId"] as? String ?: ""
+                    val removedNickname = map["nickname"] as? String ?: ""
 
-                    participantsList.removeIf { it.userId == userId }
+                    participantsList.removeIf { it.userId == removedUserId }
 
                     runOnUiThread {
                         participantsAdapter.notifyDataSetChanged()
                         updateParticipantCount()
                     }
 
-                    android.util.Log.d("RoomActivity", "참여자 퇴장: $nickname")
+                    android.util.Log.d("RoomActivity", "🚪 참여자 퇴장: $removedNickname")
+
+                    // 🔥 방장 위임 체크
+                    checkAndTransferHost()
                 }
             }
 
@@ -356,6 +512,69 @@ class RoomActivity : AppCompatActivity() {
 
         participantsRef.addChildEventListener(participantsListener!!)
     }
+
+    // 🔥 방장 위임 체크
+    private fun checkAndTransferHost() {
+        // ✅ 먼저 참가자 수 확인
+        participantsRef.get().addOnSuccessListener { participantsSnapshot ->
+            val participantCount = participantsSnapshot.childrenCount.toInt()
+
+            android.util.Log.d("RoomActivity", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            android.util.Log.d("RoomActivity", "🔍 방장 위임 체크")
+            android.util.Log.d("RoomActivity", "   - 남은 참가자 수: $participantCount")
+            android.util.Log.d("RoomActivity", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+            // ✅ 참가자가 0명이면 방 삭제
+            if (participantCount == 0) {
+                android.util.Log.d("RoomActivity", "🗑️ 모든 참가자 퇴장 → 방 삭제")
+
+                roomRef.removeValue()
+                    .addOnSuccessListener {
+                        android.util.Log.d("RoomActivity", "✅ 빈 방 삭제 완료: $roomCode")
+                    }
+                    .addOnFailureListener { e ->
+                        android.util.Log.e("RoomActivity", "❌ 방 삭제 실패: ${e.message}")
+                    }
+
+                return@addOnSuccessListener
+            }
+
+            // ✅ 참가자가 있으면 방장 확인
+            roomRef.child("hostId").get().addOnSuccessListener { hostSnapshot ->
+                val currentHostId = hostSnapshot.getValue(String::class.java) ?: ""
+
+                // 현재 방장이 참가자 목록에 있는지 확인
+                val hostExists = participantsList.any { it.userId == currentHostId }
+
+                if (!hostExists && participantsList.isNotEmpty()) {
+                    // 🔥 방장 위임: 첫 번째 참가자를 새 방장으로
+                    val newHost = participantsList.first()
+
+                    android.util.Log.d("RoomActivity", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+                    android.util.Log.d("RoomActivity", "👑 방장 위임 발생!")
+                    android.util.Log.d("RoomActivity", "   - 이전 방장: $currentHostId (퇴장)")
+                    android.util.Log.d("RoomActivity", "   - 새 방장: ${newHost.nickname} (${newHost.userId})")
+                    android.util.Log.d("RoomActivity", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+                    // Firebase에 새 방장 설정
+                    roomRef.child("hostId").setValue(newHost.userId)
+                        .addOnSuccessListener {
+                            // participants에서 isHost 업데이트
+                            participantsRef.child(newHost.userId).child("isHost").setValue(true)
+
+                            runOnUiThread {
+                                Toast.makeText(
+                                    this@RoomActivity,
+                                    "🔄 ${newHost.nickname}님이 새 방장이 되었습니다",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                }
+            }
+        }
+    }
+
 
     private fun listenToStartCommand() {
         startCommandListener = object : ValueEventListener {
@@ -376,6 +595,8 @@ class RoomActivity : AppCompatActivity() {
                     }
 
                     android.util.Log.d("RoomActivity", "타겟 수: ${allTargets.size}")
+
+                    isPumasiRunning = true
 
                     executeStartCommand(allTargets)
 
@@ -474,6 +695,19 @@ class RoomActivity : AppCompatActivity() {
         roomRef.child("startCommand").setValue(startCommand)
             .addOnSuccessListener {
                 android.util.Log.d("RoomActivity", "✅ 품앗이 시작 명령 전송 성공")
+
+                Handler(Looper.getMainLooper()).postDelayed({
+                    Toast.makeText(
+                        this,
+                        "✅ 품앗이 시작!\n💓 하트비트 전송 중\n🛑 강제 중지만 가능",
+                        Toast.LENGTH_LONG
+                    ).show()
+
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        moveTaskToBack(true)
+                    }, 500)
+
+                }, 1000)
             }
             .addOnFailureListener { e ->
                 Toast.makeText(this, "시작 명령 전송 실패: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -481,7 +715,6 @@ class RoomActivity : AppCompatActivity() {
             }
     }
 
-    // ✅ 수정: executeStartCommand() - userId 전달
     private fun executeStartCommand(allTargets: List<Map<String, Any>>) {
         val service = AutoClickService.instance
         if (service == null) {
@@ -489,33 +722,26 @@ class RoomActivity : AppCompatActivity() {
             return
         }
 
-        try {
-            val serviceIntent = Intent(this, FloatingPauseService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(serviceIntent)
-            } else {
-                startService(serviceIntent)
-            }
-        } catch (e: Exception) {
-            Toast.makeText(this, "서비스 시작 실패: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
+        // ❌ FloatingPauseService 시작 코드 완전 제거
 
         val targetQueue = allTargets.mapNotNull { target ->
-            val userId = target["userId"] as? String ?: return@mapNotNull null
+            val targetUserId = target["userId"] as? String ?: return@mapNotNull null
             val keyword = target["keyword"] as? String ?: return@mapNotNull null
             val businessName = target["businessName"] as? String ?: return@mapNotNull null
 
-            Triple(keyword, businessName, userId)
+            Triple(keyword, businessName, targetUserId)
         }
 
         android.util.Log.d("RoomActivity", "=== 품앗이 큐 생성 완료 ===")
         android.util.Log.d("RoomActivity", "큐 크기: ${targetQueue.size}")
 
-        service.startPumasi(targetQueue, userId)
+        service.startPumasi(targetQueue, userId, roomCode)
 
-        Toast.makeText(this, "✅ 품앗이 매크로 시작!\n총 ${targetQueue.size}개 처리", Toast.LENGTH_LONG).show()
-
-        finish()
+        Toast.makeText(
+            this,
+            "✅ 품앗이 매크로 시작!\n총 ${targetQueue.size}개 처리\n🛑 강제 중지만 가능\n\n🔥 완료 시 자동으로 방에서 나갑니다!",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun updateParticipantCount() {
@@ -530,9 +756,15 @@ class RoomActivity : AppCompatActivity() {
     }
 
     private fun showLeaveDialog() {
+        val message = if (isPumasiRunning) {
+            "⚠️ 품앗이가 실행 중입니다!\n\n나가도 매크로는 계속 진행되며,\n완료 시 자동으로 방에서 나갑니다.\n\n정말 지금 나가시겠습니까?"
+        } else {
+            "정말 나가시겠습니까?"
+        }
+
         AlertDialog.Builder(this)
             .setTitle("🚪 방 나가기")
-            .setMessage("정말 나가시겠습니까?")
+            .setMessage(message)
             .setPositiveButton("나가기") { _, _ ->
                 leaveRoom()
             }
@@ -540,67 +772,107 @@ class RoomActivity : AppCompatActivity() {
             .show()
     }
 
-    // ✅ 수정: leaveRoom() - currentCount 감소 + 빈 방 삭제
     private fun leaveRoom() {
-        // 1. 참여자 목록에서 제거
-        participantsRef.child(userId).removeValue()
-            .addOnSuccessListener {
-                android.util.Log.d("RoomActivity", "✅ 참여자 목록에서 제거 완료")
+        if (hasLeftRoom) {
+            android.util.Log.d("RoomActivity", "⚠️ 이미 방을 나갔습니다 (중복 방지)")
+            return
+        }
 
-                // 2. currentCount 감소
-                roomRef.runTransaction(object : Transaction.Handler {
-                    override fun doTransaction(currentData: MutableData): Transaction.Result {
-                        val currentCount = currentData.child("currentCount").getValue(Int::class.java) ?: 0
-                        val newCount = (currentCount - 1).coerceAtLeast(0)
-                        currentData.child("currentCount").value = newCount
-                        return Transaction.success(currentData)
+        hasLeftRoom = true
+        android.util.Log.d("RoomActivity", "🚪 방 나가기 시작")
+
+        FirebaseManager.leaveRoom(roomCode, userId) { success, remainingCount ->
+            runOnUiThread {
+                if (success) {
+                    if (remainingCount == 0) {
+                        Toast.makeText(this, "✅ 방에서 나갔습니다 (빈 방 삭제됨)", Toast.LENGTH_SHORT).show()
+                        android.util.Log.d("RoomActivity", "✅ 빈 방 삭제됨: $roomCode")
+                    } else {
+                        Toast.makeText(this, "✅ 방에서 나갔습니다", Toast.LENGTH_SHORT).show()
+                        android.util.Log.d("RoomActivity", "✅ 남은 인원: $remainingCount")
                     }
-
-                    override fun onComplete(error: DatabaseError?, committed: Boolean, currentData: DataSnapshot?) {
-                        if (committed && currentData != null) {
-                            val remainingCount = currentData.child("currentCount").getValue(Int::class.java) ?: 0
-                            android.util.Log.d("RoomActivity", "✅ 남은 인원: $remainingCount")
-
-                            // 3. 남은 인원이 0명이면 방 삭제
-                            if (remainingCount == 0) {
-                                roomRef.removeValue().addOnSuccessListener {
-                                    android.util.Log.d("RoomActivity", "✅ 빈 방 삭제 완료: $roomCode")
-                                }
-                            }
-                        }
-                    }
-                })
-
-                Toast.makeText(this, "방에서 나갔습니다", Toast.LENGTH_SHORT).show()
-                finish()
+                    finish()
+                } else {
+                    Toast.makeText(this, "❌ 나가기 실패", Toast.LENGTH_SHORT).show()
+                    hasLeftRoom = false
+                }
             }
-            .addOnFailureListener { e ->
-                Toast.makeText(this, "나가기 실패: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
+        }
     }
 
-    // ✅ 수정: onDestroy() - 백업 처리
     override fun onDestroy() {
         super.onDestroy()
 
-        // 리스너 제거
+        try {
+            unregisterReceiver(pumasiCompleteReceiver)
+            android.util.Log.d("RoomActivity", "✅ 품앗이 완료 리시버 해제")
+        } catch (e: Exception) {
+            android.util.Log.e("RoomActivity", "리시버 해제 실패: ${e.message}")
+        }
+
+        if (::onBackPressedCallback.isInitialized) {
+            onBackPressedCallback.remove()
+            android.util.Log.d("RoomActivity", "✅ 뒤로가기 콜백 제거")
+        }
+
         participantsListener?.let {
             participantsRef.removeEventListener(it)
+            android.util.Log.d("RoomActivity", "✅ 참여자 리스너 제거")
         }
 
         startCommandListener?.let {
             roomRef.child("startCommand").removeEventListener(it)
+            android.util.Log.d("RoomActivity", "✅ 시작 명령 리스너 제거")
         }
 
         roomDeletionListener?.let {
             roomRef.removeEventListener(it)
+            android.util.Log.d("RoomActivity", "✅ 방 삭제 리스너 제거")
+        }
+
+        // 🔥 방장 변경 리스너 제거
+        hostChangeListener?.let {
+            roomRef.child("hostId").removeEventListener(it)
+            android.util.Log.d("RoomActivity", "✅ 방장 변경 리스너 제거")
+        }
+
+        if (!hasLeftRoom && !isFinishing) {
+            android.util.Log.d("RoomActivity", "⚠️ 비정상 종료 감지, 백업 퇴장 처리")
+
+            // ✅ 먼저 내 참가자 정보 삭제
+            participantsRef.child(userId).removeValue()
+                .addOnSuccessListener {
+                    android.util.Log.d("RoomActivity", "✅ 백업: 참가자 정보 삭제 완료")
+
+                    // ✅ 남은 참가자 수 확인
+                    participantsRef.get().addOnSuccessListener { snapshot ->
+                        val remainingCount = snapshot.childrenCount.toInt()
+
+                        android.util.Log.d("RoomActivity", "🔍 백업: 남은 참가자 수 = $remainingCount")
+
+                        // ✅ 0명이면 방 삭제
+                        if (remainingCount == 0) {
+                            android.util.Log.d("RoomActivity", "🗑️ 백업: 빈 방 삭제 $roomCode")
+
+                            roomRef.removeValue()
+                                .addOnSuccessListener {
+                                    android.util.Log.d("RoomActivity", "✅ 백업: 방 삭제 완료")
+                                }
+                                .addOnFailureListener { e ->
+                                    android.util.Log.e("RoomActivity", "❌ 백업: 방 삭제 실패: ${e.message}")
+                                }
+                        } else {
+                            // ✅ currentCount만 업데이트
+                            roomRef.child("currentCount").setValue(remainingCount)
+                                .addOnSuccessListener {
+                                    android.util.Log.d("RoomActivity", "✅ 백업: currentCount 업데이트 완료 ($remainingCount)")
+                                }
+                        }
+                    }
+                }
         }
 
         android.util.Log.d("RoomActivity", "액티비티 종료")
-    }
-
-    override fun onBackPressed() {
-        showLeaveDialog()
     }
 }
 
@@ -629,7 +901,7 @@ class ParticipantsAdapter(
     private val participants: List<Participant>
 ) : RecyclerView.Adapter<ParticipantsAdapter.ViewHolder>() {
 
-    class ViewHolder(view: android.view.View) : RecyclerView.ViewHolder(view) {
+    class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
         val tvHostIcon: TextView = view.findViewById(R.id.tvHostIcon)
         val tvNickname: TextView = view.findViewById(R.id.tvNickname)
         val tvStatus: TextView = view.findViewById(R.id.tvStatus)
@@ -647,10 +919,10 @@ class ParticipantsAdapter(
         holder.tvNickname.text = participant.nickname
 
         if (participant.isHost) {
-            holder.tvHostIcon.visibility = android.view.View.VISIBLE
+            holder.tvHostIcon.visibility = View.VISIBLE
             holder.tvHostIcon.text = "👑"
         } else {
-            holder.tvHostIcon.visibility = android.view.View.GONE
+            holder.tvHostIcon.visibility = View.GONE
         }
 
         holder.tvStatus.post {

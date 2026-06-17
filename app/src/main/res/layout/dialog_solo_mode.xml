@@ -3,79 +3,75 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:padding="24dp"
-    android:background="#FFFFFF">
+    android:padding="16dp">
 
-    <!-- 제목 -->
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="솔로 모드 설정"
-        android:textSize="20sp"
+        android:text="🎯 솔로 모드 설정"
+        android:textSize="18sp"
         android:textStyle="bold"
-        android:textColor="#000000"
+        android:textColor="#1976D2"
         android:gravity="center"
-        android:layout_marginBottom="24dp" />
+        android:layout_marginBottom="16dp"/>
 
-    <!-- ✅ 검색 키워드 (Spinner로 변경) -->
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="검색 키워드"
+        android:text="🔑 검색 키워드"
         android:textSize="14sp"
-        android:textColor="#666666"
-        android:layout_marginBottom="4dp" />
+        android:textStyle="bold"
+        android:layout_marginBottom="8dp"/>
 
     <Spinner
         android:id="@+id/spinnerKeyword"
         android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:background="@android:drawable/edit_text"
+        android:layout_height="wrap_content"
+        android:minHeight="48dp"
+        android:background="@android:drawable/btn_dropdown"
         android:padding="12dp"
-        android:layout_marginBottom="16dp" />
+        android:layout_marginBottom="16dp"/>
 
-    <!-- 업체명 -->
     <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="🏢 업체명 (변경 불가)"
+        android:textSize="14sp"
+        android:textStyle="bold"
+        android:layout_marginBottom="8dp"/>
+
+    <TextView
+        android:id="@+id/tvBusinessName"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="업체명"
-        android:textSize="14sp"
-        android:textColor="#666666"
-        android:layout_marginBottom="4dp" />
-
-    <EditText
-        android:id="@+id/etBusinessName"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:hint="예: 강남 스시"
-        android:inputType="text"
-        android:maxLines="1"
-        android:background="@android:drawable/edit_text"
+        android:textSize="16sp"
+        android:background="#F5F5F5"
         android:padding="12dp"
-        android:layout_marginBottom="16dp" />
+        android:layout_marginBottom="16dp"/>
 
-    <!-- 반복 횟수 -->
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="반복 횟수"
+        android:text="🔄 반복 횟수"
         android:textSize="14sp"
-        android:textColor="#666666"
-        android:layout_marginBottom="8dp" />
+        android:textStyle="bold"
+        android:layout_marginBottom="8dp"/>
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:layout_marginBottom="24dp">
+        android:layout_marginBottom="16dp">
 
         <Button
             android:id="@+id/btnDecrease"
             android:layout_width="60dp"
-            android:layout_height="48dp"
-            android:text="-"
-            android:textSize="20sp" />
+            android:layout_height="60dp"
+            android:text="−"
+            android:textSize="24sp"
+            android:backgroundTint="#FF5252"/>
 
         <TextView
             android:id="@+id/tvRepeatCount"
@@ -83,26 +79,37 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="1"
-            android:textSize="24sp"
+            android:textSize="28sp"
             android:textStyle="bold"
-            android:textColor="#000000"
-            android:gravity="center" />
+            android:gravity="center"
+            android:padding="12dp"/>
 
         <Button
             android:id="@+id/btnIncrease"
             android:layout_width="60dp"
-            android:layout_height="48dp"
+            android:layout_height="60dp"
             android:text="+"
-            android:textSize="20sp" />
+            android:textSize="24sp"
+            android:backgroundTint="#4CAF50"/>
+
     </LinearLayout>
 
-    <!-- 시작 버튼 -->
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="💡 각 반복마다 10분 간격이 있습니다"
+        android:textSize="12sp"
+        android:textColor="#757575"
+        android:background="#FFFDE7"
+        android:padding="8dp"
+        android:layout_marginBottom="16dp"/>
+
     <Button
         android:id="@+id/btnStartSolo"
         android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:text="시작하기"
+        android:layout_height="60dp"
+        android:text="🚀 솔로 모드 시작"
         android:textSize="16sp"
-        android:textStyle="bold" />
+        android:backgroundTint="#1976D2"/>
 
 </LinearLayout>
